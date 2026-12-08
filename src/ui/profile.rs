@@ -86,10 +86,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, id: &str) {
                             app.actions
                                 .push(Action::Open(Page::Playlist(playlist.id.clone())));
                         }
-                        egui::Popup::context_menu(&card.response)
+                        fastframe_ui::Menu::new()
                             .id(ui.make_persistent_id(("profile-playlist-menu", &playlist.uri)))
-                            .frame(widgets::menu_frame(&palette))
-                            .show(|ui| {
+                            .show_context(&card.response, |ui| {
                                 widgets::context_menu_items(
                                     ui,
                                     app,
@@ -148,10 +147,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, id: &str) {
                                 app.actions
                                     .push(Action::Open(Page::Artist(artist.id.clone())));
                             }
-                            egui::Popup::context_menu(&card.response)
+                            fastframe_ui::Menu::new()
                                 .id(ui.make_persistent_id(("profile-artist-menu", &artist.uri)))
-                                .frame(widgets::menu_frame(&palette))
-                                .show(|ui| {
+                                .show_context(&card.response, |ui| {
                                     widgets::context_menu_items(
                                         ui,
                                         app,

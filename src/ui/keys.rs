@@ -31,7 +31,7 @@ struct SwipeNavState {
 /// Clears the current frame's horizontal-scroll regions before views draw.
 pub(crate) fn clear_horizontal_scroll_rects(ctx: &egui::Context) {
     ctx.data_mut(|data| {
-        data.insert_temp::<Vec<egui::Rect>>(egui::Id::new(HORIZONTAL_SCROLL_RECTS_ID), Vec::new());
+        data.insert_temp::<Vec<egui::Rect>>(egui::Id::unique(HORIZONTAL_SCROLL_RECTS_ID), Vec::new());
     });
 }
 
@@ -39,7 +39,7 @@ pub(crate) fn clear_horizontal_scroll_rects(ctx: &egui::Context) {
 /// scroll its items rather than navigating Back/Forward.
 pub(crate) fn note_horizontal_scroll(ui: &egui::Ui, rect: egui::Rect) {
     ui.ctx().data_mut(|data| {
-        let rects = data.get_temp_mut_or_default::<Vec<egui::Rect>>(egui::Id::new(
+        let rects = data.get_temp_mut_or_default::<Vec<egui::Rect>>(egui::Id::unique(
             HORIZONTAL_SCROLL_RECTS_ID,
         ));
         rects.push(rect);
@@ -51,7 +51,7 @@ fn is_hovering_horizontal_scroll(ctx: &egui::Context) -> bool {
         return false;
     };
     ctx.data(|data| {
-        data.get_temp::<Vec<egui::Rect>>(egui::Id::new(HORIZONTAL_SCROLL_RECTS_ID))
+        data.get_temp::<Vec<egui::Rect>>(egui::Id::unique(HORIZONTAL_SCROLL_RECTS_ID))
             .is_some_and(|rects| rects.iter().any(|rect| rect.contains(pos)))
     })
 }
@@ -319,6 +319,7 @@ fn handle_touchpad_swipe(app: &mut App, ctx: &egui::Context, blocked: bool) {
                         delta,
                         modifiers,
                         phase,
+                        ..
                     } => Some((*unit, *delta, *modifiers, *phase)),
                     _ => None,
                 })
@@ -329,7 +330,7 @@ fn handle_touchpad_swipe(app: &mut App, ctx: &egui::Context, blocked: bool) {
     if blocked {
         ctx.data_mut(|data| {
             let state =
-                data.get_temp_mut_or_default::<SwipeNavState>(egui::Id::new(TOUCHPAD_SWIPE_ID));
+                data.get_temp_mut_or_default::<SwipeNavState>(egui::Id::unique(TOUCHPAD_SWIPE_ID));
             state.accumulated_x = 0.0;
             // Lock any horizontal scroll gesture that started/passed over a
             // horizontal shelf so trailing inertia slightly outside it cannot
@@ -356,7 +357,7 @@ fn handle_touchpad_swipe(app: &mut App, ctx: &egui::Context, blocked: bool) {
     }
 
     let mut state = ctx
-        .data(|data| data.get_temp::<SwipeNavState>(egui::Id::new(TOUCHPAD_SWIPE_ID)))
+        .data(|data| data.get_temp::<SwipeNavState>(egui::Id::unique(TOUCHPAD_SWIPE_ID)))
         .unwrap_or_default();
     let mut fired = None;
     for (unit, delta, modifiers, phase) in wheels {
@@ -410,7 +411,7 @@ fn handle_touchpad_swipe(app: &mut App, ctx: &egui::Context, blocked: bool) {
         }
     }
     ctx.data_mut(|data| {
-        data.insert_temp(egui::Id::new(TOUCHPAD_SWIPE_ID), state);
+        data.insert_temp(egui::Id::unique(TOUCHPAD_SWIPE_ID), state);
     });
     if let Some(action) = fired {
         app.actions.push(action);
@@ -664,8 +665,8 @@ mod tests {
             Modifiers::CTRL | Modifiers::COMMAND
         };
         let ctx = egui::Context::default();
-        let field = egui::Id::new("keys-test-field");
-        let row = egui::Id::new("keys-test-row");
+        let field = egui::Id::unique("keys-test-field");
+        let row = egui::Id::unique("keys-test-row");
         let mut text = String::from("find this song");
         let end = text.chars().count();
         // Shortcuts first, then the page, as `ui::show` draws a frame.
@@ -1115,7 +1116,7 @@ mod tests {
                         ui.allocate_space(egui::vec2(400.0, content_height));
                         scroll_page(ui);
                     });
-                    offset = scroll.state.offset.y;
+                    offset = scroll.state.clamped_offset().y;
                     height = scroll.inner_rect.height();
                 },
             );
@@ -1322,7 +1323,7 @@ mod tests {
     #[test]
     fn page_keys_yield_to_text_fields_popups_and_disabled_views() {
         let mut page = PageHarness::new();
-        let field = egui::Id::new("page-scroll-field");
+        let field = egui::Id::unique("page-scroll-field");
         let mut text = String::from("find this song");
         let mut tall_with_field = |ui: &mut egui::Ui, enabled: bool| {
             if !enabled {
@@ -1352,7 +1353,7 @@ mod tests {
         );
 
         page.ctx.memory_mut(|memory| memory.surrender_focus(field));
-        let popup = egui::Id::new("page-scroll-popup");
+        let popup = egui::Id::unique("page-scroll-popup");
         egui::Popup::open_id(&page.ctx, popup);
         let (offset, _, _) = page.frame(
             2000.0,
@@ -1411,6 +1412,7 @@ mod tests {
                     delta: egui::vec2(dx, dy),
                     modifiers: Modifiers::NONE,
                     phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
                 },
             ],
             ..Default::default()
@@ -1450,7 +1452,7 @@ mod tests {
         // Pointer inside a registered horizontal scroll container blocks swipe navigation.
         ctx.data_mut(|data| {
             data.insert_temp(
-                egui::Id::new(HORIZONTAL_SCROLL_RECTS_ID),
+                egui::Id::unique(HORIZONTAL_SCROLL_RECTS_ID),
                 vec![egui::Rect::from_min_size(
                     egui::pos2(50.0, 50.0),
                     egui::vec2(200.0, 100.0),
@@ -1517,6 +1519,7 @@ mod tests {
                         delta: egui::vec2(dx, 0.0),
                         modifiers: Modifiers::NONE,
                         phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Unknown,
                     },
                 ],
                 ..Default::default()
@@ -1553,7 +1556,7 @@ mod tests {
         // real non-collapsed rect inside the visible viewport.
         run_frame(&mut app, 0.0, 1.00, egui::pos2(200.0, 220.0));
         let rects = ctx
-            .data(|data| data.get_temp::<Vec<egui::Rect>>(egui::Id::new(HORIZONTAL_SCROLL_RECTS_ID)))
+            .data(|data| data.get_temp::<Vec<egui::Rect>>(egui::Id::unique(HORIZONTAL_SCROLL_RECTS_ID)))
             .unwrap_or_default();
         assert_eq!(rects.len(), 1, "overflowing shelf should register its rect");
         let shelf_rect = rects[0];

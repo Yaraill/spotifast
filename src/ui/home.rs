@@ -64,7 +64,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     ui.add_space(10.0);
     let topbar_chips = ui
         .ctx()
-        .data(|data| data.get_temp::<bool>(egui::Id::new("home-topbar-chips-shown")))
+        .data(|data| data.get_temp::<bool>(egui::Id::unique("home-topbar-chips-shown")))
         .unwrap_or(false);
     if !topbar_chips {
         home_filter_row(app, ui);
@@ -969,7 +969,7 @@ fn live_radio_card(
     };
     let fill = theme::ease_color(
         ui.ctx(),
-        egui::Id::new(("live-radio-fill", palette.dark)),
+        egui::Id::unique(("live-radio-fill", palette.dark)),
         target_fill,
         theme::ART_EASE_SECONDS,
     );
@@ -1702,10 +1702,9 @@ fn bento_peak_and_friends(app: &mut App, ui: &mut egui::Ui, width: f32) {
                 }
                 if let Some(user_id) = crate::util::uri_id(&friend.user_uri) {
                     let user_id = user_id.to_string();
-                    egui::Popup::context_menu(&resp)
+                    fastframe_ui::Menu::new()
                         .id(ui.make_persistent_id(("home-friend-menu", &friend.user_uri)))
-                        .frame(widgets::menu_frame(&palette))
-                        .show(|ui| {
+                        .show_context(&resp, |ui| {
                             if widgets::menu_item(
                                 ui,
                                 &palette,
@@ -2515,10 +2514,9 @@ fn quick_access_grid(
                     app.actions.push(Action::Open(page.clone()));
                 }
                 if !liked && let Some(uri) = uri {
-                    egui::Popup::context_menu(&response)
+                    fastframe_ui::Menu::new()
                         .id(ui.make_persistent_id(("quick-access-menu", tile_height as u32, uri)))
-                        .frame(widgets::menu_frame(&palette))
-                        .show(|ui| match song {
+                        .show_context(&response, |ui| match song {
                             Some(track) => widgets::item_menu(
                                 ui,
                                 app,
@@ -2632,7 +2630,6 @@ fn new_releases(app: &mut App, ui: &mut egui::Ui) {
 }
 
 fn release_card(app: &mut App, ui: &mut egui::Ui, album: &Album) {
-    let palette = app.palette;
     let artists =
         crate::api::models::join_names(album.artists.iter().map(|artist| artist.name.as_str()));
     let subtitle = if artists.is_empty() {
@@ -2666,16 +2663,14 @@ fn release_card(app: &mut App, ui: &mut egui::Ui, album: &Album) {
         app.actions
             .push(Action::Open(Page::Album(album.id.clone())));
     }
-    egui::Popup::context_menu(&card.response)
+    fastframe_ui::Menu::new()
         .id(ui.make_persistent_id(("home-new-releases-menu", &album.uri)))
-        .frame(widgets::menu_frame(&palette))
-        .show(|ui| {
+        .show_context(&card.response, |ui| {
             widgets::context_menu_items(ui, app, &album.uri, &album.name, None);
         });
 }
 
 fn playlist_cards(app: &mut App, ui: &mut egui::Ui, menu: &str, playlists: &[Playlist]) {
-    let palette = app.palette;
     for playlist in playlists {
         let base_subtitle = playlist
             .description
@@ -2719,10 +2714,9 @@ fn playlist_cards(app: &mut App, ui: &mut egui::Ui, menu: &str, playlists: &[Pla
             app.actions
                 .push(Action::Open(Page::Playlist(playlist.id.clone())));
         }
-        egui::Popup::context_menu(&card.response)
+        fastframe_ui::Menu::new()
             .id(ui.make_persistent_id((menu, &playlist.uri)))
-            .frame(widgets::menu_frame(&palette))
-            .show(|ui| {
+            .show_context(&card.response, |ui| {
                 let owned = app.user_id().is_some_and(|id| playlist.owned_by(id));
                 widgets::context_menu_items(
                     ui,
@@ -2810,10 +2804,9 @@ fn recently_played(app: &mut App, ui: &mut egui::Ui) {
                     app.actions
                         .push(Action::Open(Page::Album(album.id.clone())));
                 }
-                egui::Popup::context_menu(&card.response)
+                fastframe_ui::Menu::new()
                     .id(ui.make_persistent_id(("home-recently_played-menu", &track.uri)))
-                    .frame(widgets::menu_frame(&palette))
-                    .show(|ui| {
+                    .show_context(&card.response, |ui| {
                         widgets::item_menu(
                             ui,
                             app,
@@ -2960,10 +2953,9 @@ fn podcasts(app: &mut App, ui: &mut egui::Ui) {
                 if card.clicked && !show.id.is_empty() {
                     app.actions.push(Action::Open(Page::Show(show.id.clone())));
                 }
-                egui::Popup::context_menu(&card.response)
+                fastframe_ui::Menu::new()
                     .id(ui.make_persistent_id(("home-podcasts-menu", &episode.uri)))
-                    .frame(widgets::menu_frame(&palette))
-                    .show(|ui| {
+                    .show_context(&card.response, |ui| {
                         widgets::item_menu(
                             ui,
                             app,
@@ -3044,10 +3036,9 @@ fn top_artists(app: &mut App, ui: &mut egui::Ui) {
                     app.actions
                         .push(Action::Open(Page::Artist(artist.id.clone())));
                 }
-                egui::Popup::context_menu(&card.response)
+                fastframe_ui::Menu::new()
                     .id(ui.make_persistent_id(("home-top_artists-menu", &artist.uri)))
-                    .frame(widgets::menu_frame(&palette))
-                    .show(|ui| {
+                    .show_context(&card.response, |ui| {
                         widgets::context_menu_items(ui, app, &artist.uri, &artist.name, None);
                     });
             }
@@ -3305,10 +3296,9 @@ fn podcasts_filter_view(app: &mut App, ui: &mut egui::Ui) {
                 if card.clicked && !show.id.is_empty() {
                     app.actions.push(Action::Open(Page::Show(show.id.clone())));
                 }
-                egui::Popup::context_menu(&card.response)
+                fastframe_ui::Menu::new()
                     .id(ui.make_persistent_id(("home-podcast-show-menu", &show.uri)))
-                    .frame(widgets::menu_frame(&palette))
-                    .show(|ui| {
+                    .show_context(&card.response, |ui| {
                         widgets::context_menu_items(ui, app, &show.uri, &show.name, None);
                     });
             }

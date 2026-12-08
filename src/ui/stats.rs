@@ -940,10 +940,9 @@ fn top_tracks_section(app: &mut App, ui: &mut egui::Ui, ranked: &[RankedTrack]) 
                 index: index as u32,
             });
         }
-        egui::Popup::context_menu(&resp)
+        fastframe_ui::Menu::new()
             .id(ui.make_persistent_id(("stats-track-menu", index, &entry.track.uri)))
-            .frame(widgets::menu_frame(&palette))
-            .show(|ui| {
+            .show_context(&resp, |ui| {
                 widgets::item_menu(
                     ui,
                     app,

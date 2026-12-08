@@ -227,7 +227,7 @@ fn eased_lead(ctx: &egui::Context, palette: &Palette, art: Option<Color32>) -> C
     let seconds = crate::motion::seconds(ctx, GLOW_FADE_SECONDS);
     let channel = |axis: &'static str, value: u8| {
         ctx.animate_value_with_time(
-            egui::Id::new(("glass-lead", axis)),
+            egui::Id::unique(("glass-lead", axis)),
             f32::from(value),
             seconds,
         )

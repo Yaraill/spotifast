@@ -48,7 +48,7 @@ const LEAD_GUESS: f32 = super::widgets::PAGE_PADDING + 2.0 * 32.0 + 3.0 * ITEM_S
 const BADGE_CHIP: f32 = 15.0 + BADGE_PADDING_Y;
 
 fn lead_id() -> egui::Id {
-    egui::Id::new("topbar-lead")
+    egui::Id::unique("topbar-lead")
 }
 
 /// The narrowest the bar, and so the page under it, can be before its
@@ -128,7 +128,7 @@ fn badge(
     // Collapsed to its icon the badge has no text on screen, so its label
     // reaches a screen reader as the widget's name.
     response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), galley.text())
+        egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), galley.text())
     });
     ui.painter().rect_filled(
         rect,
@@ -169,7 +169,7 @@ fn nav_button(
             Sense::hover()
         },
     );
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, tooltip));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, tooltip));
     if ui.is_rect_visible(rect) {
         let fill = if palette.dark {
             egui::Color32::from_black_alpha(90)
@@ -373,9 +373,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 fit.search
             };
             ui.ctx().data_mut(|data| {
-                data.insert_temp(egui::Id::new("home-topbar-chips-shown"), show_home_chips);
+                data.insert_temp(egui::Id::unique("home-topbar-chips-shown"), show_home_chips);
             });
-            let id = egui::Id::new("global-search");
+            let id = egui::Id::unique("global-search");
             let before = app.search.query.clone();
             if app.search.focus_requested {
                 app.search.focus_requested = false;
@@ -466,11 +466,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     name.as_str().into()
                 };
                 response.widget_info(|| {
-                    egui::WidgetInfo::labeled(
-                        egui::WidgetType::Button,
-                        ui.is_enabled(),
-                        &account_label,
-                    )
+                    egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &account_label)
                 });
                 if ui.is_rect_visible(rect) {
                     let fill = if response.hovered() || response.has_focus() {
@@ -530,11 +526,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     name.clone()
                 };
                 let response = response.on_hover_text(account_tip);
-                egui::Popup::menu(&response)
-                    .frame(super::widgets::menu_frame(&palette))
-                    .align(egui::RectAlign::BOTTOM_END)
-                    .show(|ui| {
-                        ui.set_width(200.0);
+                fastframe_ui::Menu::new()
+                    .min_width(200.0)
+                    .max_width(200.0)
+                    .placement(fastframe_ui::PopoverPlacement::BottomEnd)
+                    .show(&response, |menu| {
+                        let ui = menu.ui();
                         ui.add_space(4.0);
                         // The plan sits right under the name, as one block:
                         // a row of its own each would put a control's height
@@ -556,6 +553,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                                 }
                             });
                         });
+                        let ui = menu;
                         super::widgets::menu_separator(ui, &palette);
                         if let Some(user_id) = app.user_id().map(str::to_string)
                             && super::widgets::menu_item(
