@@ -584,6 +584,7 @@ pub struct App {
 
     pub auth: AuthStatus,
     pub user: Option<User>,
+    pub user_revision: u64,
     pub local_device_id: Option<String>,
     /// Ignore the previous local song until a Connect transfer reports its track.
     local_transfer_sequence: Option<u64>,
@@ -744,6 +745,7 @@ pub struct App {
     /// Saved shows Spotify marks as audiobooks, which librespot cannot play;
     /// the Podcasts shelf leaves them out.
     pub audiobook_shows: HashSet<String>,
+    pub audiobook_shows_revision: u64,
     /// Saved shows already asked about.
     audiobooks_requested: HashSet<String>,
     /// Headers the streaming session read for library playlists the Web API
@@ -753,6 +755,7 @@ pub struct App {
     playlist_headers_requested: HashSet<String>,
     /// Album URIs positively identified as EPs by librespot.
     confirmed_ep_albums: HashSet<String>,
+    pub confirmed_ep_albums_revision: u64,
     /// Built table rows, keyed by page. Capped; dropped on reset and eviction.
     pub table_rows: HashMap<Page, TableRowsCache>,
     page_used: HashMap<Page, Instant>,
@@ -1034,6 +1037,7 @@ pub struct App {
     /// Context URIs most recently played, newest first: the sidebar's
     /// order. Kept with the session, so it survives a restart.
     pub recent_contexts: Vec<String>,
+    pub recent_contexts_revision: u64,
     /// What was playing when the app last closed, to resume from cold.
     pub resume_context: Option<String>,
     pub resume_track: Option<String>,
@@ -1058,6 +1062,7 @@ pub struct App {
     /// The account's playlist tree from Spotify, folders and all; empty
     /// until the session answers.
     pub rootlist: Vec<crate::player::RootlistEntry>,
+    pub rootlist_revision: u64,
     /// Last good tree and the account it belongs to, kept across restarts.
     rootlist_cache: Option<CachedRootlist>,
     /// The read of the verified account's cached library on its way.
@@ -1092,6 +1097,9 @@ pub struct App {
     pending_pastes: Vec<PendingPaste>,
     /// Sidebar folders rolled up, by their rootlist ids.
     pub collapsed_folders: Vec<String>,
+    pub collapsed_folders_revision: u64,
+    /// Bumped whenever sidebar pins or custom playlist order change.
+    pub sidebar_order_revision: u64,
     /// A newer release than this build, once GitHub has said so.
     pub update: Option<crate::updates::Release>,
     last_update_check: Option<Instant>,
@@ -1531,6 +1539,7 @@ impl App {
             reveal_theme_changes: true,
             auth: AuthStatus::Starting,
             user: None,
+            user_revision: 0,
             local_device_id: None,
             local_transfer_sequence: None,
             local_ready: false,
@@ -1645,10 +1654,12 @@ impl App {
             track_requests: HashSet::new(),
             album_types_requested: HashSet::new(),
             audiobook_shows: HashSet::new(),
+            audiobook_shows_revision: 0,
             audiobooks_requested: HashSet::new(),
             playlist_headers: HashMap::new(),
             playlist_headers_requested: HashSet::new(),
             confirmed_ep_albums: HashSet::new(),
+            confirmed_ep_albums_revision: 0,
             table_rows: HashMap::new(),
             page_used: HashMap::new(),
             track_used: HashMap::new(),
@@ -1797,6 +1808,7 @@ impl App {
             user_name_failures: HashMap::new(),
             user_images: HashMap::new(),
             recent_contexts: sanitize_recent_contexts(&session.recent_contexts),
+            recent_contexts_revision: 0,
             resume_context: session
                 .last_context
                 .as_deref()
@@ -1818,6 +1830,7 @@ impl App {
             play_search_serial: 0,
             last_album_queue: None,
             rootlist: Vec::new(),
+            rootlist_revision: 0,
             rootlist_cache: session.rootlist.clone(),
             account_caches_generation: 0,
             account_caches_due: false,
@@ -1832,6 +1845,8 @@ impl App {
             copied_songs: Vec::new(),
             pending_pastes: Vec::new(),
             collapsed_folders: session.collapsed_folders.clone(),
+            collapsed_folders_revision: 0,
+            sidebar_order_revision: 0,
             update: None,
             last_update_check: None,
             update_checking: false,
@@ -2176,18 +2191,25 @@ impl App {
             return;
         };
         let mut unread = Vec::new();
+        let mut changed = false;
         for playlist in playlists
             .iter_mut()
             .filter(|playlist| playlist.name.is_empty() && !playlist.id.is_empty())
         {
             match self.playlist_headers.get(&playlist.id) {
-                Some(header) => playlist.fill_blank_from(header),
+                Some(header) => {
+                    playlist.fill_blank_from(header);
+                    changed = true;
+                }
                 None => {
                     if self.playlist_headers_requested.insert(playlist.id.clone()) {
                         unread.push(playlist.id.clone());
                     }
                 }
             }
+        }
+        if changed {
+            self.library.playlists_revision = self.library.playlists_revision.wrapping_add(1);
         }
         if !unread.is_empty() {
             self.backend.send(Command::PlaylistHeaders(unread));
@@ -3578,6 +3600,7 @@ impl App {
                         });
                         self.rootlist = rootlist.entries;
                         self.editable_by_grant = rootlist.editable;
+                        self.rootlist_revision = self.rootlist_revision.wrapping_add(1);
                         if let Some(account_id) = account_id {
                             self.rootlist_cache = Some(CachedRootlist {
                                 account_id,
@@ -3654,7 +3677,11 @@ impl App {
                     result,
                 } => self.receive_play_counts(uri, generation, result),
                 Event::AudiobookShows(uris) => {
-                    self.audiobook_shows.extend(uris);
+                    if !uris.is_empty() {
+                        self.audiobook_shows.extend(uris);
+                        self.audiobook_shows_revision =
+                            self.audiobook_shows_revision.wrapping_add(1);
+                    }
                 }
                 Event::PlaylistHeader(header) => {
                     self.playlist_headers.insert(header.id.clone(), *header);
@@ -3683,7 +3710,10 @@ impl App {
                 } => self.receive_prerelease_saved(&uri, saved, generation, result),
                 Event::AlbumType { uri, result } => match result {
                     Ok(true) => {
-                        self.confirmed_ep_albums.insert(uri);
+                        if self.confirmed_ep_albums.insert(uri) {
+                            self.confirmed_ep_albums_revision =
+                                self.confirmed_ep_albums_revision.wrapping_add(1);
+                        }
                     }
                     Ok(false) => {}
                     Err(error) => log::debug!("album type unavailable for {uri}: {error}"),
@@ -4191,6 +4221,7 @@ impl App {
                 self.web_app = None;
                 self.shared_grant = false;
                 self.user = None;
+                self.user_revision = self.user_revision.wrapping_add(1);
                 self.premium_notice_shown = false;
                 self.local = LocalState::default();
                 self.local_ready = false;
@@ -4201,6 +4232,7 @@ impl App {
                 self.rootlist_cache = None;
                 self.device_history = Default::default();
                 self.editable_by_grant.clear();
+                self.rootlist_revision = self.rootlist_revision.wrapping_add(1);
                 self.account_caches_due = false;
                 self.session_dirty = true;
                 self.reset_data();
@@ -4373,19 +4405,26 @@ impl App {
             }
             Page::Albums => {
                 if !self.library.albums.loaded_once || self.library.albums.error.is_some() {
-                    self.library.albums.error = None;
+                    if self.library.albums.error.take().is_some() {
+                        self.library.albums.revision = self.library.albums.revision.wrapping_add(1);
+                    }
                     self.load_more(Page::Albums);
                 }
             }
             Page::Artists => {
                 if !self.library.artists.loaded_once || self.library.artists.error.is_some() {
-                    self.library.artists.error = None;
+                    if self.library.artists.error.take().is_some() {
+                        self.library.artists.revision =
+                            self.library.artists.revision.wrapping_add(1);
+                    }
                     self.load_more(Page::Artists);
                 }
             }
             Page::Podcasts => {
                 if !self.library.shows.loaded_once || self.library.shows.error.is_some() {
-                    self.library.shows.error = None;
+                    if self.library.shows.error.take().is_some() {
+                        self.library.shows.revision = self.library.shows.revision.wrapping_add(1);
+                    }
                     self.load_more(Page::Podcasts);
                 }
             }
@@ -4521,6 +4560,23 @@ impl App {
         // Pages still on their way belong to the signed-out account's load.
         self.library = Library {
             playlists_generation: self.library.playlists_generation,
+            playlists_revision: self.library.playlists_revision.wrapping_add(1),
+            liked: PagedList {
+                revision: self.library.liked.revision.wrapping_add(1),
+                ..Default::default()
+            },
+            albums: PagedList {
+                revision: self.library.albums.revision.wrapping_add(1),
+                ..Default::default()
+            },
+            artists: crate::model::CursorList {
+                revision: self.library.artists.revision.wrapping_add(1),
+                ..Default::default()
+            },
+            shows: PagedList {
+                revision: self.library.shows.revision.wrapping_add(1),
+                ..Default::default()
+            },
             ..Library::default()
         };
         self.liked_songs = crate::liked::LikedSongs::default();
@@ -4560,10 +4616,12 @@ impl App {
         self.show_pages.clear();
         self.album_types_requested.clear();
         self.audiobook_shows.clear();
+        self.audiobook_shows_revision = self.audiobook_shows_revision.wrapping_add(1);
         self.audiobooks_requested.clear();
         self.playlist_headers.clear();
         self.playlist_headers_requested.clear();
         self.confirmed_ep_albums.clear();
+        self.confirmed_ep_albums_revision = self.confirmed_ep_albums_revision.wrapping_add(1);
         self.saved.clear();
         self.saved_pending.clear();
         self.track_recordings.clear();
@@ -7100,6 +7158,7 @@ impl App {
             library.playlists_incoming = Some(Vec::new());
         } else {
             library.playlists = Loadable::Loading;
+            library.playlists_revision = library.playlists_revision.wrapping_add(1);
             library.playlists_incoming = None;
             library.playlists_whole = false;
         }
@@ -7143,15 +7202,26 @@ impl App {
         let Some(playlists) = library.playlists.get_mut() else {
             return;
         };
+        let mut changed = false;
         for edit in &library.playlists_edits {
             match &edit.added {
                 Some(playlist) => {
                     if !playlists.iter().any(|listed| listed.uri == edit.uri) {
                         playlists.insert(0, playlist.clone());
+                        changed = true;
                     }
                 }
-                None => playlists.retain(|listed| listed.uri != edit.uri),
+                None => {
+                    let before = playlists.len();
+                    playlists.retain(|listed| listed.uri != edit.uri);
+                    if playlists.len() != before {
+                        changed = true;
+                    }
+                }
             }
+        }
+        if changed {
+            library.playlists_revision = library.playlists_revision.wrapping_add(1);
         }
     }
 
@@ -7226,6 +7296,7 @@ impl App {
                 self.reconcile_playlist_cover(&playlist.id, &mut playlist.images);
             }
             self.library.playlists = Loadable::Loaded(playlists);
+            self.library.playlists_revision = self.library.playlists_revision.wrapping_add(1);
             self.library.playlists_whole = true;
             self.fill_blank_playlists();
             if self.library.playlists_loading_since.is_some() {
@@ -8367,6 +8438,7 @@ impl App {
                 let list = &mut self.library.albums;
                 if let Some(offset) = list.next_offset.filter(|_| list.can_load_more()) {
                     list.loading = true;
+                    list.revision = list.revision.wrapping_add(1);
                     self.backend.api(ApiRequest::SavedAlbums { offset });
                 }
             }
@@ -8374,6 +8446,7 @@ impl App {
                 let list = &mut self.library.artists;
                 if list.can_load_more() {
                     list.loading = true;
+                    list.revision = list.revision.wrapping_add(1);
                     self.backend.api(ApiRequest::FollowedArtists {
                         after: list.after.clone(),
                     });
@@ -8383,6 +8456,7 @@ impl App {
                 let list = &mut self.library.shows;
                 if let Some(offset) = list.next_offset.filter(|_| list.can_load_more()) {
                     list.loading = true;
+                    list.revision = list.revision.wrapping_add(1);
                     self.backend.api(ApiRequest::SavedShows { offset });
                 }
             }
@@ -9539,8 +9613,13 @@ impl App {
             playlist.images = cover_images(cover);
         }
         if let Some(playlists) = self.library.playlists.get_mut() {
+            let mut changed = false;
             for playlist in playlists.iter_mut().filter(|playlist| playlist.id == id) {
                 playlist.images = cover_images(cover);
+                changed = true;
+            }
+            if changed {
+                self.library.playlists_revision = self.library.playlists_revision.wrapping_add(1);
             }
         }
     }
@@ -9612,8 +9691,14 @@ impl App {
                     playlist.images = images.clone();
                 }
                 if let Some(playlists) = self.library.playlists.get_mut() {
+                    let mut changed = false;
                     for playlist in playlists.iter_mut().filter(|playlist| playlist.id == id) {
                         playlist.images = images.clone();
+                        changed = true;
+                    }
+                    if changed {
+                        self.library.playlists_revision =
+                            self.library.playlists_revision.wrapping_add(1);
                     }
                 }
             }
@@ -9710,11 +9795,13 @@ impl App {
                             .map(|cached| cached.entries.clone())
                             .unwrap_or_default();
                         self.editable_by_grant.clear();
+                        self.rootlist_revision = self.rootlist_revision.wrapping_add(1);
                     }
                     if changed || due {
                         self.request_account_caches();
                     }
                     self.user = Some(user);
+                    self.user_revision = self.user_revision.wrapping_add(1);
                     self.sync_follower_whats_new();
                     let page = self.page().clone();
                     self.ensure_loaded(page);
@@ -10289,6 +10376,8 @@ impl App {
                                 }
                                 slot => *slot = Loadable::Loaded(page.items),
                             }
+                            self.library.playlists_revision =
+                                self.library.playlists_revision.wrapping_add(1);
                             true
                         }
                     };
@@ -10314,6 +10403,7 @@ impl App {
                                 keep_spotify_playlists(shown, &mut incoming);
                             }
                             library.playlists = Loadable::Loaded(incoming);
+                            library.playlists_revision = library.playlists_revision.wrapping_add(1);
                         }
                         library.playlists_whole = true;
                         library.playlists_loading_since = None;
@@ -10352,6 +10442,7 @@ impl App {
                         log::warn!("could not refresh the playlist list: {error}");
                     } else if offset == 0 {
                         library.playlists = Loadable::Failed(error.to_string());
+                        library.playlists_revision = library.playlists_revision.wrapping_add(1);
                     } else {
                         self.toast_error(
                             // Translators: {error} is an error message.
@@ -10912,6 +11003,7 @@ impl App {
                     }
                     Err(error) => list.error = Some(friendly_api_error(self.locale, &error)),
                 }
+                list.revision = list.revision.wrapping_add(1);
             }
             ApiResponse::SavedShows { offset, .. }
                 if self.library.shows.next_offset != Some(offset) => {}
@@ -12043,6 +12135,7 @@ impl App {
         self.recent_contexts.retain(|held| held != &uri);
         self.recent_contexts.insert(0, uri);
         self.recent_contexts.truncate(RECENT_CONTEXTS_KEPT);
+        self.recent_contexts_revision = self.recent_contexts_revision.wrapping_add(1);
     }
 
     /// Whether the sidebar lists `uri`, so its order has a place for it.
@@ -12068,6 +12161,7 @@ impl App {
             if Self::is_sidebar_context(&uri) && !self.recent_contexts.iter().any(|held| held == &uri)
             {
                 self.recent_contexts.push(uri);
+                self.recent_contexts_revision = self.recent_contexts_revision.wrapping_add(1);
                 self.session_dirty = true;
             }
         }
@@ -16269,9 +16363,24 @@ impl App {
                 if sort.supports(shelf) {
                     self.settings.library_sort.insert(shelf, sort);
                     match shelf {
-                        crate::settings::LibraryShelf::Albums => self.library.albums.error = None,
-                        crate::settings::LibraryShelf::Artists => self.library.artists.error = None,
-                        crate::settings::LibraryShelf::Podcasts => self.library.shows.error = None,
+                        crate::settings::LibraryShelf::Albums => {
+                            if self.library.albums.error.take().is_some() {
+                                self.library.albums.revision =
+                                    self.library.albums.revision.wrapping_add(1);
+                            }
+                        }
+                        crate::settings::LibraryShelf::Artists => {
+                            if self.library.artists.error.take().is_some() {
+                                self.library.artists.revision =
+                                    self.library.artists.revision.wrapping_add(1);
+                            }
+                        }
+                        crate::settings::LibraryShelf::Podcasts => {
+                            if self.library.shows.error.take().is_some() {
+                                self.library.shows.revision =
+                                    self.library.shows.revision.wrapping_add(1);
+                            }
+                        }
                         crate::settings::LibraryShelf::Playlists => {}
                     }
                     self.mark_settings_dirty();
@@ -16287,6 +16396,7 @@ impl App {
                 } else {
                     self.collapsed_folders.push(id);
                 }
+                self.collapsed_folders_revision = self.collapsed_folders_revision.wrapping_add(1);
                 self.session_dirty = true;
             }
             Action::ArrangeLibrary {
@@ -16319,6 +16429,7 @@ impl App {
                 self.settings
                     .sidebar_order
                     .retain(|key| !self.settings.pinned_contexts.contains(key));
+                self.sidebar_order_revision = self.sidebar_order_revision.wrapping_add(1);
                 self.mark_settings_dirty();
             }
             Action::SetTheme(choice) => {

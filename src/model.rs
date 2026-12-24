@@ -558,6 +558,7 @@ impl<T> PagedList<T> {
         self.loading = false;
         self.error = Some(error);
         self.loaded_once = true;
+        self.revision = self.revision.wrapping_add(1);
     }
 
     pub fn reset_at(&mut self, offset: u32) {
@@ -600,6 +601,7 @@ pub struct CursorList<T> {
     pub error: Option<String>,
     pub loaded_once: bool,
     pub complete: bool,
+    pub revision: u64,
 }
 
 impl<T> Default for CursorList<T> {
@@ -611,13 +613,17 @@ impl<T> Default for CursorList<T> {
             error: None,
             loaded_once: false,
             complete: false,
+            revision: 0,
         }
     }
 }
 
 impl<T> CursorList<T> {
     pub fn reset(&mut self) {
-        *self = Self::default();
+        *self = Self {
+            revision: self.revision.wrapping_add(1),
+            ..Default::default()
+        };
     }
 
     pub fn can_load_more(&self) -> bool {
@@ -628,6 +634,7 @@ impl<T> CursorList<T> {
 #[derive(Default)]
 pub struct Library {
     pub playlists: Loadable<Vec<Playlist>>,
+    pub playlists_revision: u64,
     pub playlists_next: Option<u32>,
     /// Which load of the playlists the pages on their way belong to. Every
     /// load from the top takes a new one, so a page asked for by an earlier

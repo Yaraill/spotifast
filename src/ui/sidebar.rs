@@ -1,5 +1,8 @@
 //! The left panel: navigation and Your Library.
 
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
 use egui::{Align, CornerRadius, Frame, Layout, Margin, Rect, Sense, Vec2, pos2, vec2};
 
 use crate::api::models::pick_image;
@@ -427,6 +430,22 @@ fn first_ranks<'a>(
 /// order. New playlists precede a saved local arrangement, and pinned playlists
 /// are shown at the top level rather than inside their folders.
 fn order_entries(app: &App, shelf: Filter, sort: LibrarySort, entries: &mut [Entry]) {
+    let pinned_contexts: HashSet<&str> = app
+        .settings
+        .pinned_contexts
+        .iter()
+        .map(String::as_str)
+        .collect();
+    order_entries_with_pins(app, shelf, sort, &pinned_contexts, entries);
+}
+
+fn order_entries_with_pins(
+    app: &App,
+    shelf: Filter,
+    sort: LibrarySort,
+    pinned_contexts: &HashSet<&str>,
+    entries: &mut [Entry],
+) {
     match sort {
         LibrarySort::Name => {
             // Each row sorts under the folders that hold it: its key is the
@@ -504,7 +523,7 @@ fn order_entries(app: &App, shelf: Filter, sort: LibrarySort, entries: &mut [Ent
     });
     if shelf == Filter::Playlists {
         for entry in entries {
-            if app.settings.pinned_contexts.contains(&entry.uri) {
+            if pinned_contexts.contains(entry.uri.as_str()) {
                 entry.depth = 0;
             }
         }
@@ -747,7 +766,24 @@ fn paint_expanded_art(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
 /// playlists the account does not own and folders left empty, with counts
 /// reflecting the visible rows. Text search stays flat so matches in
 /// collapsed folders remain reachable. Liked Songs belongs to the account.
+#[cfg(all(test, feature = "demo"))]
 fn playlist_rows(app: &App, sort: LibrarySort, needle: &str, entries: &mut Vec<Entry>) {
+    let pinned_contexts: HashSet<&str> = app
+        .settings
+        .pinned_contexts
+        .iter()
+        .map(String::as_str)
+        .collect();
+    playlist_rows_with_pins(app, sort, needle, &pinned_contexts, entries);
+}
+
+fn playlist_rows_with_pins(
+    app: &App,
+    sort: LibrarySort,
+    needle: &str,
+    pinned_contexts: &HashSet<&str>,
+    entries: &mut Vec<Entry>,
+) {
     let liked = liked_entry(app);
     if needle.is_empty() || liked.name.to_lowercase().contains(needle) {
         entries.push(liked);
@@ -764,8 +800,9 @@ fn playlist_rows(app: &App, sort: LibrarySort, needle: &str, entries: &mut Vec<E
         _ => false,
     };
     if folders && needle.is_empty() {
-        folder_rows(app, user_id.unwrap_or(""), entries);
+        folder_rows_with_pins(app, user_id.unwrap_or(""), pinned_contexts, entries);
     } else if let Some(playlists) = app.library.playlists.get() {
+        let art = EntryArt::of(app);
         for (index, playlist) in playlists.iter().enumerate() {
             if app.settings.library_by_you && !user_id.is_some_and(|id| playlist.owned_by(id)) {
                 continue;
@@ -780,21 +817,77 @@ fn playlist_rows(app: &App, sort: LibrarySort, needle: &str, entries: &mut Vec<E
                 user_id.unwrap_or(""),
                 app.can_edit_playlist(playlist),
                 0,
-                EntryArt::of(app),
+                art,
             ));
         }
     }
 }
 
+/// Computes the number of matching playlists inside every folder in `rootlist`
+/// in a single O(R) pass, indexed by each `FolderStart`'s position in `rootlist`.
+/// Nested folder counts roll up into every enclosing folder, matching the
+/// previous per-folder scans.
+fn compute_folder_counts(
+    rootlist: &[crate::player::RootlistEntry],
+    include_playlist: impl Fn(&str) -> bool,
+) -> Vec<usize> {
+    use crate::player::RootlistEntry;
+    let mut counts = vec![0usize; rootlist.len()];
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    for (index, row) in rootlist.iter().enumerate() {
+        match row {
+            RootlistEntry::FolderStart { .. } => stack.push((index, 0)),
+            RootlistEntry::FolderEnd => {
+                if let Some((start, count)) = stack.pop() {
+                    counts[start] = count;
+                    if let Some(parent) = stack.last_mut() {
+                        parent.1 += count;
+                    }
+                }
+            }
+            RootlistEntry::Playlist(uri) => {
+                if let Some(top) = stack.last_mut()
+                    && include_playlist(uri.as_str())
+                {
+                    top.1 += 1;
+                }
+            }
+        }
+    }
+    while let Some((start, count)) = stack.pop() {
+        counts[start] = count;
+        if let Some(parent) = stack.last_mut() {
+            parent.1 += count;
+        }
+    }
+    counts
+}
+
 /// Playlist rows in account order, including collapsible folders (#95).
 /// With the By You filter only owned playlists are shown; folders left
 /// empty are hidden and their counts reflect the visible rows.
+#[cfg(all(test, feature = "demo"))]
 fn folder_rows(app: &App, user_id: &str, entries: &mut Vec<Entry>) {
+    let pinned_contexts: HashSet<&str> = app
+        .settings
+        .pinned_contexts
+        .iter()
+        .map(String::as_str)
+        .collect();
+    folder_rows_with_pins(app, user_id, &pinned_contexts, entries);
+}
+
+fn folder_rows_with_pins(
+    app: &App,
+    user_id: &str,
+    pinned_contexts: &HashSet<&str>,
+    entries: &mut Vec<Entry>,
+) {
     use crate::player::RootlistEntry;
     let Some(playlists) = app.library.playlists.get() else {
         return;
     };
-    let by_uri: std::collections::HashMap<&str, (usize, &crate::api::models::Playlist)> = playlists
+    let by_uri: HashMap<&str, (usize, &crate::api::models::Playlist)> = playlists
         .iter()
         .enumerate()
         .map(|(index, playlist)| (playlist.uri.as_str(), (index, playlist)))
@@ -804,6 +897,15 @@ fn folder_rows(app: &App, user_id: &str, entries: &mut Vec<Entry>) {
     let visible = |playlist: &crate::api::models::Playlist| {
         !by_you || owner.is_some_and(|id| playlist.owned_by(id))
     };
+    let folder_counts = compute_folder_counts(&app.rootlist, |uri| {
+        !by_you
+            || by_uri
+                .get(uri)
+                .is_some_and(|(_, playlist)| visible(playlist))
+    });
+    let collapsed_folders: HashSet<&str> =
+        app.collapsed_folders.iter().map(String::as_str).collect();
+    let art = EntryArt::of(app);
     let mut depth = 0u8;
     // Rows inside a rolled-up folder stay off the list; the stack knows
     // how deep the rolled-up one sits.
@@ -811,25 +913,21 @@ fn folder_rows(app: &App, user_id: &str, entries: &mut Vec<Entry>) {
     // Folders emptied by the ownership filter are skipped with their whole
     // subtree; the depth below remembers where the skipped folder started.
     let mut skipped_from: Option<u8> = None;
-    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    for row in &app.rootlist {
+    let mut seen: HashSet<&str> = HashSet::new();
+    for (row_index, row) in app.rootlist.iter().enumerate() {
         match row {
             RootlistEntry::FolderStart { id, name } => {
                 if skipped_from.is_some() || hidden_from.is_some() {
                     depth += 1;
                     continue;
                 }
-                let count = if by_you {
-                    folder_visible_playlists(&app.rootlist, &by_uri, &visible, id)
-                } else {
-                    folder_playlists(&app.rootlist, id)
-                };
+                let count = folder_counts[row_index];
                 if by_you && count == 0 {
                     skipped_from = Some(depth);
                     depth += 1;
                     continue;
                 }
-                let collapsed = app.collapsed_folders.contains(id);
+                let collapsed = collapsed_folders.contains(id.as_str());
                 entries.push(Entry {
                     image: None,
                     grid_image: None,
@@ -878,7 +976,7 @@ fn folder_rows(app: &App, user_id: &str, entries: &mut Vec<Entry>) {
                 if !seen.insert(uri.as_str()) {
                     continue;
                 }
-                if hidden_from.is_some() && !app.settings.pinned_contexts.contains(uri) {
+                if hidden_from.is_some() && !pinned_contexts.contains(uri.as_str()) {
                     continue;
                 }
                 entries.push(playlist_entry(
@@ -888,7 +986,7 @@ fn folder_rows(app: &App, user_id: &str, entries: &mut Vec<Entry>) {
                     user_id,
                     app.can_edit_playlist(playlist),
                     depth,
-                    EntryArt::of(app),
+                    art,
                 ));
             }
         }
@@ -907,7 +1005,7 @@ fn folder_rows(app: &App, user_id: &str, entries: &mut Vec<Entry>) {
                 user_id,
                 app.can_edit_playlist(playlist),
                 0,
-                EntryArt::of(app),
+                art,
             ));
         }
     }
@@ -915,6 +1013,7 @@ fn folder_rows(app: &App, user_id: &str, entries: &mut Vec<Entry>) {
 
 /// How many playlists a folder holds that pass the ownership filter,
 /// nested ones included. Counts occurrences like `folder_playlists`.
+#[cfg(all(test, feature = "demo"))]
 fn folder_visible_playlists(
     rootlist: &[crate::player::RootlistEntry],
     by_uri: &std::collections::HashMap<&str, (usize, &crate::api::models::Playlist)>,
@@ -956,6 +1055,7 @@ fn folder_visible_playlists(
 }
 
 /// How many playlists a folder holds, nested ones included.
+#[cfg(all(test, feature = "demo"))]
 fn folder_playlists(rootlist: &[crate::player::RootlistEntry], id: &str) -> usize {
     use crate::player::RootlistEntry;
     let mut counting = false;
@@ -985,7 +1085,7 @@ fn folder_playlists(rootlist: &[crate::player::RootlistEntry], id: &str) -> usiz
 }
 
 /// The artwork widths a row and a grid card ask for on this display.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct EntryArt {
     row: u32,
     grid: u32,
@@ -1280,18 +1380,14 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
     }
 
     let needle = app.library.filter.trim().to_lowercase();
-    let lib = collect_library_entries(app, filter, sort, &needle);
-    let entries = lib.entries;
+    let lib = prepare_sidebar_entries(ui, app, filter, sort, &needle);
+    let entries = &lib.entries;
     let loading = lib.loading;
-    let error = lib.error;
-    let more_page = lib.more_page;
+    let error = lib.error.as_deref();
+    let more_page = lib.more_page.clone();
 
     let custom_order = filter == Filter::Playlists && sort == LibrarySort::Local;
-    let pins = app.settings.library_pins();
-    let pinned_rows = entries
-        .iter()
-        .take_while(|entry| pins.iter().any(|key| key == entry.ordering_key()))
-        .count();
+    let pinned_rows = lib.pinned_rows;
     let playing_context = app.playing_context_uri();
     let context_playing = app.believed_playing();
     let current_page = app.page().clone();
@@ -1310,7 +1406,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
             if loading {
                 super::widgets::loading_row(ui, &palette, app.locale);
             }
-            if let Some(error) = &error {
+            if let Some(error) = error {
                 super::widgets::error_row(ui, app, error, None);
             }
             if entries.is_empty() && !loading && error.is_none() {
@@ -1329,7 +1425,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
                 library_grid(
                     app,
                     ui,
-                    &entries,
+                    entries,
                     filter,
                     custom_order,
                     pinned_rows,
@@ -1385,7 +1481,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
                 // as the account's collection context.
                 let current = entry_is_playing_context(entry, playing_context.as_deref());
                 let playing = context_playing && current;
-                let pinned = pins.iter().any(|key| key == entry.ordering_key());
+                let pinned = index < pinned_rows;
                 let (_, rect) = ui.allocate_space(vec2(ui.available_width(), row_height));
                 let id = ui.scope_id().with((
                     "library-row",
@@ -1626,9 +1722,9 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
                     && let Some(drag) = egui::DragAndDrop::take_payload::<DragEntry>(ui.ctx())
                 {
                     if filter == Filter::Playlists {
-                        drop_playlist_row(app, &entries, pinned_rows, slot, &drag.uri);
+                        drop_playlist_row(app, entries, pinned_rows, slot, &drag.uri);
                     } else {
-                        drop_row(app, &entries, pinned_rows, slot, &drag.uri);
+                        drop_row(app, entries, pinned_rows, slot, &drag.uri);
                     }
                 }
             }
@@ -2127,11 +2223,153 @@ fn drop_row(app: &mut App, entries: &[Entry], pinned_rows: usize, slot: usize, k
     });
 }
 
+struct SidebarCache {
+    filter: Filter,
+    sort: LibrarySort,
+    needle: String,
+    art: EntryArt,
+    library_by_you: bool,
+    locale: Locale,
+    user_id: Option<String>,
+    liked_total: Option<u32>,
+    playlists_revision: u64,
+    albums_revision: u64,
+    artists_revision: u64,
+    shows_revision: u64,
+    rootlist_revision: u64,
+    collapsed_folders_revision: u64,
+    recent_contexts_revision: u64,
+    audiobook_shows_revision: u64,
+    audiobook_shows_len: usize,
+    confirmed_ep_albums_revision: u64,
+    sidebar_order_revision: u64,
+    user_revision: u64,
+    entries: Vec<Entry>,
+    loading: bool,
+    error: Option<String>,
+    more_page: Option<Page>,
+    pinned_rows: usize,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static SIDEBAR_CACHE_REBUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn shelf_status(app: &App, filter: Filter) -> (bool, Option<&str>, Option<Page>) {
+    match filter {
+        Filter::Playlists => match &app.library.playlists {
+            Loadable::Loaded(_) => (false, None, None),
+            Loadable::Loading | Loadable::NotLoaded => (true, None, None),
+            Loadable::Failed(message) => (false, Some(message.as_str()), None),
+        },
+        Filter::Albums => (
+            app.library.albums.loading && app.library.albums.items.is_empty(),
+            app.library.albums.error.as_deref(),
+            (app.library.albums.error.is_none() && app.library.albums.can_load_more())
+                .then_some(Page::Albums),
+        ),
+        Filter::Artists => (
+            app.library.artists.loading && app.library.artists.items.is_empty(),
+            app.library.artists.error.as_deref(),
+            (app.library.artists.error.is_none() && app.library.artists.can_load_more())
+                .then_some(Page::Artists),
+        ),
+        Filter::Podcasts => (
+            app.library.shows.loading && app.library.shows.items.is_empty(),
+            app.library.shows.error.as_deref(),
+            (app.library.shows.error.is_none() && app.library.shows.can_load_more())
+                .then_some(Page::Podcasts),
+        ),
+    }
+}
+
+/// The sidebar's projected rows, cached in `egui` temp data and rebuilt only
+/// when the active shelf, sort, filter, art dimensions, locale, user identity,
+/// or any backing library/order revision changes.
+fn prepare_sidebar_entries(
+    ui: &mut egui::Ui,
+    app: &App,
+    filter: Filter,
+    sort: LibrarySort,
+    needle: &str,
+) -> Arc<SidebarCache> {
+    let art = EntryArt::of(app);
+    let user_id = app.user_id();
+    let (loading, error, more_page) = shelf_status(app, filter);
+    let cache_id = egui::Id::unique("sidebar-entries-cache");
+    let cached = ui.data(|d| d.get_temp::<Arc<SidebarCache>>(cache_id));
+
+    let is_valid = cached.as_ref().is_some_and(|c| {
+        c.filter == filter
+            && c.sort == sort
+            && c.needle == needle
+            && c.art == art
+            && c.library_by_you == app.settings.library_by_you
+            && c.locale == app.locale
+            && c.user_id.as_deref() == user_id
+            && c.liked_total == app.library.liked.total
+            && c.loading == loading
+            && c.error.as_deref() == error
+            && c.more_page == more_page
+            && c.playlists_revision == app.library.playlists_revision
+            && c.albums_revision == app.library.albums.revision
+            && c.artists_revision == app.library.artists.revision
+            && c.shows_revision == app.library.shows.revision
+            && c.rootlist_revision == app.rootlist_revision
+            && c.collapsed_folders_revision == app.collapsed_folders_revision
+            && c.recent_contexts_revision == app.recent_contexts_revision
+            && c.audiobook_shows_revision == app.audiobook_shows_revision
+            && c.audiobook_shows_len == app.audiobook_shows.len()
+            && c.confirmed_ep_albums_revision == app.confirmed_ep_albums_revision
+            && c.sidebar_order_revision == app.sidebar_order_revision
+            && c.user_revision == app.user_revision
+    });
+
+    if let Some(entry) = cached.filter(|_| is_valid) {
+        entry
+    } else {
+        #[cfg(test)]
+        SIDEBAR_CACHE_REBUILDS.with(|count| count.set(count.get() + 1));
+        let lib = collect_library_entries(app, filter, sort, needle);
+        let entry = Arc::new(SidebarCache {
+            filter,
+            sort,
+            needle: needle.to_string(),
+            art,
+            library_by_you: app.settings.library_by_you,
+            locale: app.locale,
+            user_id: user_id.map(str::to_owned),
+            liked_total: app.library.liked.total,
+            playlists_revision: app.library.playlists_revision,
+            albums_revision: app.library.albums.revision,
+            artists_revision: app.library.artists.revision,
+            shows_revision: app.library.shows.revision,
+            rootlist_revision: app.rootlist_revision,
+            collapsed_folders_revision: app.collapsed_folders_revision,
+            recent_contexts_revision: app.recent_contexts_revision,
+            audiobook_shows_revision: app.audiobook_shows_revision,
+            audiobook_shows_len: app.audiobook_shows.len(),
+            confirmed_ep_albums_revision: app.confirmed_ep_albums_revision,
+            sidebar_order_revision: app.sidebar_order_revision,
+            user_revision: app.user_revision,
+            entries: lib.entries,
+            loading: lib.loading,
+            error: lib.error,
+            more_page: lib.more_page,
+            pinned_rows: lib.pinned_rows,
+        });
+        ui.data_mut(|d| d.insert_temp(cache_id, Arc::clone(&entry)));
+        entry
+    }
+}
+
 struct LibraryEntries {
     entries: Vec<Entry>,
     loading: bool,
     error: Option<String>,
     more_page: Option<Page>,
+    pinned_rows: usize,
 }
 
 fn collect_library_entries(
@@ -2143,12 +2381,18 @@ fn collect_library_entries(
     let locale = app.locale;
     let mut entries: Vec<Entry> = Vec::new();
     let art = EntryArt::of(app);
+    let pinned_contexts: HashSet<&str> = app
+        .settings
+        .pinned_contexts
+        .iter()
+        .map(String::as_str)
+        .collect();
     let mut loading = false;
     let mut error: Option<String> = None;
     let mut more_page: Option<Page> = None;
     match filter {
         Filter::Playlists => {
-            playlist_rows(app, sort, needle, &mut entries);
+            playlist_rows_with_pins(app, sort, needle, &pinned_contexts, &mut entries);
             match &app.library.playlists {
                 Loadable::Loaded(_) => {}
                 Loadable::Loading | Loadable::NotLoaded => loading = true,
@@ -2260,12 +2504,24 @@ fn collect_library_entries(
             }
         }
     }
-    order_entries(app, filter, sort, &mut entries);
+    order_entries_with_pins(app, filter, sort, &pinned_contexts, &mut entries);
+    let pinned_rows = entries
+        .iter()
+        .take_while(|entry| {
+            let key = entry.ordering_key();
+            if key == LIKED_SONGS_KEY {
+                app.settings.liked_songs_pinned
+            } else {
+                pinned_contexts.contains(key)
+            }
+        })
+        .count();
     LibraryEntries {
         entries,
         loading,
         error,
         more_page,
+        pinned_rows,
     }
 }
 
@@ -2328,7 +2584,7 @@ fn rail_contents(app: &mut App, ui: &mut egui::Ui) {
         .data(|data| data.get_temp::<Filter>(egui::Id::unique("sidebar-filter")))
         .unwrap_or_default();
     let sort = selected_sort(app, filter);
-    let lib = collect_library_entries(app, filter, sort, "");
+    let lib = prepare_sidebar_entries(ui, app, filter, sort, "");
     let custom_order = filter == Filter::Playlists && sort == LibrarySort::Local;
 
     ui.spacing_mut().item_spacing.y = 6.0;
@@ -2485,7 +2741,7 @@ fn rail_contents(app: &mut App, ui: &mut egui::Ui) {
                 finish_entry_interaction(app, ui, &response, entry, false, custom_order, true);
                 response.on_hover_text(tooltip);
             });
-            if let Some(page) = lib.more_page {
+            if let Some(page) = lib.more_page.clone() {
                 super::widgets::load_more_when_near_end(ui, app, page, true);
             }
         },
@@ -3454,6 +3710,707 @@ mod ordering_tests {
         drop_playlist_row(&mut app, &entries, 0, end, LIKED_SONGS_KEY);
         apply_actions(&mut app);
         assert_eq!(full_playlist_order(&app).last().unwrap(), LIKED_SONGS_KEY);
+        app.backend.shutdown();
+    }
+
+    fn reset_rebuilds() {
+        SIDEBAR_CACHE_REBUILDS.with(|count| count.set(0));
+    }
+
+    fn rebuild_count() -> usize {
+        SIDEBAR_CACHE_REBUILDS.with(std::cell::Cell::get)
+    }
+
+    fn prepare_in_frame(
+        ctx: &egui::Context,
+        app: &App,
+        filter: Filter,
+        sort: LibrarySort,
+        needle: &str,
+    ) -> Arc<SidebarCache> {
+        let mut out = None;
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            out = Some(prepare_sidebar_entries(ui, app, filter, sort, needle));
+        });
+        output.textures_delta.clear();
+        out.expect("sidebar cache prepared")
+    }
+
+    fn render_sidebar_frame(ctx: &egui::Context, app: &mut App) -> Arc<SidebarCache> {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            show(app, ui);
+        });
+        output.textures_delta.clear();
+        ctx.data(|d| {
+            d.get_temp::<Arc<SidebarCache>>(egui::Id::unique("sidebar-entries-cache"))
+                .expect("sidebar cache populated")
+        })
+    }
+
+    #[test]
+    fn steady_state_frames_reuse_cached_sidebar_entries_in_expanded_and_rail_modes() {
+        use crate::settings::SidebarMode;
+
+        let mut app = app("steady-state-cache");
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        reset_rebuilds();
+
+        app.settings.set_sidebar_mode(SidebarMode::Expanded);
+        let first = render_sidebar_frame(&ctx, &mut app);
+        assert_eq!(rebuild_count(), 1, "first frame must populate the cache");
+
+        for _ in 0..10 {
+            let next = render_sidebar_frame(&ctx, &mut app);
+            assert!(
+                Arc::ptr_eq(&first, &next),
+                "steady-state expanded frames must reuse the cached Arc<SidebarCache>"
+            );
+        }
+        assert_eq!(
+            rebuild_count(),
+            1,
+            "steady-state expanded frames must perform zero rebuilds"
+        );
+
+        // Switching to Rail mode with an empty filter shares the same cache entry.
+        app.settings.set_sidebar_mode(SidebarMode::Rail);
+        for _ in 0..10 {
+            let next = render_sidebar_frame(&ctx, &mut app);
+            assert!(
+                Arc::ptr_eq(&first, &next),
+                "rail mode with empty filter should reuse the cached Arc<SidebarCache>"
+            );
+        }
+        assert_eq!(
+            rebuild_count(),
+            1,
+            "steady-state rail frames must perform zero rebuilds"
+        );
+
+        // Non-empty filter in expanded mode rebuilds once, then hits on steady-state frames.
+        app.settings.set_sidebar_mode(SidebarMode::Expanded);
+        app.library.filter = "alpha".into();
+        let filtered = render_sidebar_frame(&ctx, &mut app);
+        assert_eq!(rebuild_count(), 2);
+        assert!(!Arc::ptr_eq(&first, &filtered));
+        for _ in 0..5 {
+            let next = render_sidebar_frame(&ctx, &mut app);
+            assert!(Arc::ptr_eq(&filtered, &next));
+        }
+        assert_eq!(rebuild_count(), 2);
+
+        // Switching to rail mode passes an empty needle, rebuilding once and then hitting.
+        app.settings.set_sidebar_mode(SidebarMode::Rail);
+        let rail = render_sidebar_frame(&ctx, &mut app);
+        assert_eq!(rebuild_count(), 3);
+        assert!(!Arc::ptr_eq(&filtered, &rail));
+        for _ in 0..5 {
+            let next = render_sidebar_frame(&ctx, &mut app);
+            assert!(Arc::ptr_eq(&rail, &next));
+        }
+        assert_eq!(rebuild_count(), 3);
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn every_sidebar_mutation_invalidates_the_cache_on_the_next_frame() {
+        use crate::api::models::{Album, Artist, SavedAlbum, SavedShow, Show, User};
+        use crate::player::RootlistEntry;
+        use crate::settings::LanguageChoice;
+
+        let mut app = app("invalidation");
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        reset_rebuilds();
+
+        let mut expected_rebuilds = 0usize;
+        let assert_rebuilt = |ctx: &egui::Context,
+                              app: &App,
+                              filter: Filter,
+                              needle: &str,
+                              prev: &mut Arc<SidebarCache>,
+                              expected: &mut usize,
+                              label: &str| {
+            let sort = selected_sort(app, filter);
+            let next = prepare_in_frame(ctx, app, filter, sort, needle);
+            *expected += 1;
+            assert_eq!(
+                rebuild_count(),
+                *expected,
+                "{label} must invalidate the sidebar cache on the next frame"
+            );
+            assert!(
+                !Arc::ptr_eq(prev, &next),
+                "{label} must produce a fresh Arc<SidebarCache>"
+            );
+            // A second identical frame must immediately hit the cache again.
+            let steady = prepare_in_frame(ctx, app, filter, sort, needle);
+            assert!(
+                Arc::ptr_eq(&next, &steady),
+                "{label} must stabilize to a cache hit on the following frame"
+            );
+            assert_eq!(rebuild_count(), *expected);
+            *prev = next;
+        };
+
+        // Initial cold build.
+        let mut prev = prepare_in_frame(
+            &ctx,
+            &app,
+            Filter::Playlists,
+            selected_sort(&app, Filter::Playlists),
+            "",
+        );
+        expected_rebuilds += 1;
+        assert_eq!(rebuild_count(), expected_rebuilds);
+
+        // 1. Filter text change.
+        assert_rebuilt(
+            &ctx,
+            &app,
+            Filter::Playlists,
+            "alpha",
+            &mut prev,
+            &mut expected_rebuilds,
+            "filter text",
+        );
+
+        // 2. Sort mode change.
+        app.apply(
+            Action::SetLibrarySort {
+                shelf: Filter::Playlists,
+                sort: LibrarySort::Name,
+            },
+            &ctx,
+        );
+        assert_rebuilt(
+            &ctx,
+            &app,
+            Filter::Playlists,
+            "",
+            &mut prev,
+            &mut expected_rebuilds,
+            "sort mode",
+        );
+
+        // 3. Rootlist change.
+        app.rootlist = vec![
+            RootlistEntry::FolderStart {
+                id: "f1".into(),
+                name: "Folder 1".into(),
+            },
+            RootlistEntry::Playlist(uri("a")),
+            RootlistEntry::FolderEnd,
+        ];
+        app.rootlist_revision = app.rootlist_revision.wrapping_add(1);
+        assert_rebuilt(
+            &ctx,
+            &app,
+            Filter::Playlists,
+            "",
+            &mut prev,
+            &mut expected_rebuilds,
+            "rootlist",
+        );
+
+        // 4. Collapsed folder toggle.
+        app.apply(Action::ToggleLibraryFolder("f1".into()), &ctx);
+        assert_rebuilt(
+            &ctx,
+            &app,
+            Filter::Playlists,
+            "",
+            &mut prev,
+            &mut expected_rebuilds,
+            "collapsed folders",
+        );
+
+        // 5. Pins and sidebar order change.
+        app.apply(
+            Action::ArrangeLibrary {
+                pinned: vec![LIKED_SONGS_KEY.into(), uri("d")],
+                playlist_order: Some(vec![uri("c"), uri("b"), uri("a")]),
+            },
+            &ctx,
+        );
+        assert_rebuilt(
+            &ctx,
+            &app,
+            Filter::Playlists,
+            "",
+            &mut prev,
+            &mut expected_rebuilds,
+            "pins and sidebar_order",
+        );
+
+        // 6. library_by_you toggle.
+        app.apply(Action::SetLibraryByYou(true), &ctx);
+        assert_rebuilt(
+            &ctx,
+            &app,
+            Filter::Playlists,
+            "",
+            &mut prev,
+            &mut expected_rebuilds,
+            "library_by_you",
+        );
+        app.apply(Action::SetLibraryByYou(false), &ctx);
+        assert_rebuilt(
+            &ctx,
+            &app,
+            Filter::Playlists,
+            "",
+            &mut prev,
+            &mut expected_rebuilds,
+            "library_by_you reset",
+        );
+
+        // 7. Locale change.
+        app.apply(
+            Action::SetLanguage(LanguageChoice::Locale(Locale::German)),
+            &ctx,
+        );
+        assert_rebuilt(
+            &ctx,
+            &app,
+            Filter::Playlists,
+            "",
+            &mut prev,
+            &mut expected_rebuilds,
+            "locale",
+        );
+
+        // 8. Recent contexts change.
+        app.apply(
+            Action::SetLibrarySort {
+                shelf: Filter::Playlists,
+                sort: LibrarySort::RecentlyPlayed,
+            },
+            &ctx,
+        );
+        assert_rebuilt(
+            &ctx,
+            &app,
+            Filter::Playlists,
+            "",
+            &mut prev,
+            &mut expected_rebuilds,
+            "recently played sort",
+        );
+        app.recent_contexts.insert(0, uri("c"));
+        app.recent_contexts_revision = app.recent_contexts_revision.wrapping_add(1);
+        assert_rebuilt(
+            &ctx,
+            &app,
+            Filter::Playlists,
+            "",
+            &mut prev,
+            &mut expected_rebuilds,
+            "recent_contexts",
+        );
+
+        // 9. Playlists mutation via playlists_revision.
+        app.library.playlists.get_mut().unwrap().push(Playlist {
+            id: "e".into(),
+            uri: uri("e"),
+            name: "Echo".into(),
+            ..Default::default()
+        });
+        app.library.playlists_revision = app.library.playlists_revision.wrapping_add(1);
+        assert_rebuilt(
+            &ctx,
+            &app,
+            Filter::Playlists,
+            "",
+            &mut prev,
+            &mut expected_rebuilds,
+            "playlists",
+        );
+
+        // 10. Liked total change.
+        app.library.liked.total = Some(app.library.liked.total.unwrap_or(0) + 1);
+        assert_rebuilt(
+            &ctx,
+            &app,
+            Filter::Playlists,
+            "",
+            &mut prev,
+            &mut expected_rebuilds,
+            "liked_total",
+        );
+
+        // 11. User identity change.
+        app.user = Some(User {
+            id: "other-user".into(),
+            ..Default::default()
+        });
+        app.user_revision = app.user_revision.wrapping_add(1);
+        assert_rebuilt(
+            &ctx,
+            &app,
+            Filter::Playlists,
+            "",
+            &mut prev,
+            &mut expected_rebuilds,
+            "user identity",
+        );
+
+        // 12. EntryArt dimensions change (pixels_per_point).
+        app.pixels_per_point = 2.0;
+        assert_rebuilt(
+            &ctx,
+            &app,
+            Filter::Playlists,
+            "",
+            &mut prev,
+            &mut expected_rebuilds,
+            "EntryArt dimensions",
+        );
+
+        // 13. Albums shelf + pagination/mutation + EP confirmation.
+        assert_rebuilt(
+            &ctx,
+            &app,
+            Filter::Albums,
+            "",
+            &mut prev,
+            &mut expected_rebuilds,
+            "switch to Albums shelf",
+        );
+        app.library.albums.absorb(
+            0,
+            crate::api::models::Page {
+                items: vec![SavedAlbum {
+                    added_at: Some("2026-01-01T00:00:00Z".into()),
+                    album: Album {
+                        id: "al1".into(),
+                        uri: "spotify:album:al1".into(),
+                        name: "Album One".into(),
+                        ..Default::default()
+                    },
+                }],
+                total: 1,
+                limit: 50,
+                offset: 0,
+                next: None,
+            },
+        );
+        assert_rebuilt(
+            &ctx,
+            &app,
+            Filter::Albums,
+            "",
+            &mut prev,
+            &mut expected_rebuilds,
+            "albums absorb",
+        );
+        app.confirmed_ep_albums_revision = app.confirmed_ep_albums_revision.wrapping_add(1);
+        assert_rebuilt(
+            &ctx,
+            &app,
+            Filter::Albums,
+            "",
+            &mut prev,
+            &mut expected_rebuilds,
+            "confirmed_ep_albums",
+        );
+
+        // 14. Artists shelf + reset/mutation.
+        assert_rebuilt(
+            &ctx,
+            &app,
+            Filter::Artists,
+            "",
+            &mut prev,
+            &mut expected_rebuilds,
+            "switch to Artists shelf",
+        );
+        app.library.artists.items.push(Artist {
+            id: "ar1".into(),
+            uri: "spotify:artist:ar1".into(),
+            name: "Artist One".into(),
+            ..Default::default()
+        });
+        app.library.artists.revision = app.library.artists.revision.wrapping_add(1);
+        assert_rebuilt(
+            &ctx,
+            &app,
+            Filter::Artists,
+            "",
+            &mut prev,
+            &mut expected_rebuilds,
+            "artists update",
+        );
+        app.library.artists.reset();
+        assert_rebuilt(
+            &ctx,
+            &app,
+            Filter::Artists,
+            "",
+            &mut prev,
+            &mut expected_rebuilds,
+            "artists reset",
+        );
+
+        // 15. Podcasts shelf + shows absorb + audiobook_shows.
+        assert_rebuilt(
+            &ctx,
+            &app,
+            Filter::Podcasts,
+            "",
+            &mut prev,
+            &mut expected_rebuilds,
+            "switch to Podcasts shelf",
+        );
+        app.library.shows.absorb(
+            0,
+            crate::api::models::Page {
+                items: vec![SavedShow {
+                    added_at: Some("2026-01-01T00:00:00Z".into()),
+                    show: Show {
+                        id: "sh1".into(),
+                        uri: "spotify:show:sh1".into(),
+                        name: "Show One".into(),
+                        publisher: "Pub".into(),
+                        ..Default::default()
+                    },
+                }],
+                total: 1,
+                limit: 50,
+                offset: 0,
+                next: None,
+            },
+        );
+        assert_rebuilt(
+            &ctx,
+            &app,
+            Filter::Podcasts,
+            "",
+            &mut prev,
+            &mut expected_rebuilds,
+            "shows absorb",
+        );
+        app.audiobook_shows.insert("spotify:show:sh1".into());
+        app.audiobook_shows_revision = app.audiobook_shows_revision.wrapping_add(1);
+        assert_rebuilt(
+            &ctx,
+            &app,
+            Filter::Podcasts,
+            "",
+            &mut prev,
+            &mut expected_rebuilds,
+            "audiobook_shows",
+        );
+        assert!(
+            prev.entries.is_empty(),
+            "audiobook show must be filtered out after invalidation"
+        );
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn single_pass_folder_counts_match_reference_scans() {
+        use crate::player::RootlistEntry::{FolderEnd, FolderStart, Playlist as RootPlaylist};
+
+        let mut app = ownership_app("folder-counts-equivalence");
+        let playlists = app.library.playlists.get().unwrap();
+        let by_uri: HashMap<&str, (usize, &Playlist)> = playlists
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.uri.as_str(), (i, p)))
+            .collect();
+        let owner = app.user_id().filter(|id| !id.is_empty());
+        let visible = |playlist: &Playlist| owner.is_some_and(|id| playlist.owned_by(id));
+
+        let rootlist = vec![
+            FolderStart {
+                id: "outer".into(),
+                name: "Outer".into(),
+            },
+            RootPlaylist(uri("a")),       // owned
+            RootPlaylist(uri("b")),       // not owned
+            RootPlaylist(uri("missing")), // not in by_uri
+            FolderStart {
+                id: "nested_empty".into(),
+                name: "Nested Empty".into(),
+            },
+            FolderEnd,
+            FolderStart {
+                id: "nested_deep".into(),
+                name: "Nested Deep".into(),
+            },
+            RootPlaylist(uri("c")), // owned
+            FolderStart {
+                id: "leaf".into(),
+                name: "Leaf".into(),
+            },
+            RootPlaylist(uri("a")), // duplicate owned
+            RootPlaylist(uri("d")), // unknown owner
+            FolderEnd,
+            FolderEnd,
+            FolderEnd,
+            FolderStart {
+                id: "top_empty".into(),
+                name: "Top Empty".into(),
+            },
+            FolderEnd,
+            FolderStart {
+                id: "unclosed".into(),
+                name: "Unclosed".into(),
+            },
+            RootPlaylist(uri("c")),
+            RootPlaylist(uri("b")),
+        ];
+
+        let all_counts = compute_folder_counts(&rootlist, |_| true);
+        let visible_counts = compute_folder_counts(&rootlist, |u| {
+            by_uri.get(u).is_some_and(|(_, p)| visible(p))
+        });
+
+        for (index, row) in rootlist.iter().enumerate() {
+            if let FolderStart { id, .. } = row {
+                assert_eq!(
+                    all_counts[index],
+                    folder_playlists(&rootlist, id),
+                    "unfiltered count mismatch for folder {id}"
+                );
+                assert_eq!(
+                    visible_counts[index],
+                    folder_visible_playlists(&rootlist, &by_uri, &visible, id),
+                    "by_you count mismatch for folder {id}"
+                );
+            }
+        }
+        app.backend.shutdown();
+    }
+
+    /// Benchmarks 1,000 steady-state frames vs uncached per-frame collection and
+    /// cold rebuilds on a synthetic 2,000-item library with 50 folders.
+    #[test]
+    fn sidebar_cache_benchmark_2000_items_50_folders() {
+        use crate::api::models::Owner;
+        use crate::player::RootlistEntry::{FolderEnd, FolderStart, Playlist as RootPlaylist};
+        use std::time::Instant;
+
+        let mut app = app("bench-2000");
+        let owner_id = app.user_id().unwrap_or("demo-user").to_string();
+        let mut playlists = Vec::with_capacity(2000);
+        let mut rootlist = Vec::with_capacity(2200);
+        let folders = 50usize;
+        let per_folder = 2000 / folders;
+
+        for f in 0..folders {
+            // Nest 4 child folders inside every 5th parent folder.
+            rootlist.push(FolderStart {
+                id: format!("folder-{f}"),
+                name: format!("Folder {f:02}"),
+            });
+            for j in 0..per_folder {
+                let idx = f * per_folder + j;
+                let id = format!("pl-{idx:04}");
+                let pl_uri = uri(&id);
+                playlists.push(Playlist {
+                    id: id.clone(),
+                    uri: pl_uri.clone(),
+                    name: format!("Playlist {idx:04}"),
+                    owner: Owner {
+                        id: Some(if idx.is_multiple_of(2) {
+                            owner_id.clone()
+                        } else {
+                            "other".into()
+                        }),
+                        display_name: Some("Owner".into()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+                rootlist.push(RootPlaylist(pl_uri));
+            }
+            if !f.is_multiple_of(5) {
+                rootlist.push(FolderEnd);
+            }
+            if f % 5 == 4 {
+                // Close the parent folder opened at f - 4.
+                rootlist.push(FolderEnd);
+            }
+        }
+        app.library.playlists = Loadable::Loaded(playlists);
+        app.library.playlists_revision = app.library.playlists_revision.wrapping_add(1);
+        app.rootlist = rootlist;
+        app.rootlist_revision = app.rootlist_revision.wrapping_add(1);
+        app.settings.pinned_contexts = (0..20).map(|i| uri(&format!("pl-{i:04}"))).collect();
+        app.sidebar_order_revision = app.sidebar_order_revision.wrapping_add(1);
+        app.settings
+            .library_sort
+            .insert(Filter::Playlists, LibrarySort::Spotify);
+
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+
+        let filter = Filter::Playlists;
+        let sort = selected_sort(&app, filter);
+
+        // Measure uncached rebuilds (before caching) across 50 samples to keep
+        // debug-mode test runtime fast while getting a stable median.
+        let uncached_samples = 50usize;
+        let mut uncached_ns = Vec::with_capacity(uncached_samples);
+        let mut expected_len = 0usize;
+        for _ in 0..uncached_samples {
+            let start = Instant::now();
+            let lib = collect_library_entries(&app, filter, sort, "");
+            uncached_ns.push(start.elapsed().as_nanos());
+            expected_len = lib.entries.len();
+        }
+        uncached_ns.sort_unstable();
+        let uncached_median_ns = uncached_ns[uncached_ns.len() / 2];
+
+        // Measure cold cache rebuild (cache empty).
+        reset_rebuilds();
+        let cold_start = Instant::now();
+        let cold_cache = prepare_in_frame(&ctx, &app, filter, sort, "");
+        let cold_ns = cold_start.elapsed().as_nanos();
+        assert_eq!(rebuild_count(), 1);
+        assert_eq!(cold_cache.entries.len(), expected_len);
+
+        // Measure 1,000 steady-state frames hitting the cache.
+        let steady_frames = 1_000usize;
+        let mut steady_ns = Vec::with_capacity(steady_frames);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for _ in 0..steady_frames {
+                let start = Instant::now();
+                let hit = prepare_sidebar_entries(ui, &app, filter, sort, "");
+                steady_ns.push(start.elapsed().as_nanos());
+                assert!(Arc::ptr_eq(&cold_cache, &hit));
+            }
+        });
+        output.textures_delta.clear();
+        assert_eq!(
+            rebuild_count(),
+            1,
+            "1,000 steady-state frames must perform zero rebuilds"
+        );
+        steady_ns.sort_unstable();
+        let steady_median_ns = steady_ns[steady_ns.len() / 2];
+
+        let reduction_pct = if uncached_median_ns > 0 {
+            (1.0 - (steady_median_ns as f64 / uncached_median_ns as f64)) * 100.0
+        } else {
+            100.0
+        };
+        println!(
+            "sidebar_cache_benchmark (2,000 items, 50 folders, 1,000 steady frames): \
+             uncached_median={}us, cold_rebuild={}us, steady_hit_median={}ns ({:.2}% reduction)",
+            uncached_median_ns / 1_000,
+            cold_ns / 1_000,
+            steady_median_ns,
+            reduction_pct,
+        );
+        assert!(
+            reduction_pct >= 90.0,
+            "expected >=90% median frame preparation reduction, got {reduction_pct:.2}% \
+             (uncached={uncached_median_ns}ns, steady={steady_median_ns}ns)"
+        );
         app.backend.shutdown();
     }
 }
