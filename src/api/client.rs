@@ -22,6 +22,7 @@ use crate::http::Http;
 const BASE_URL: &str = "https://api.spotify.com/v1";
 const MAX_IN_FLIGHT: usize = 6;
 const MAX_BACKGROUND_IN_FLIGHT: usize = 4;
+const PLAYLIST_DUPLICATES_CONCURRENCY: usize = 4;
 const RATE_LIMIT_RETRIES: u32 = 3;
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
 
@@ -1015,17 +1016,17 @@ impl ApiClient {
 
     /// Requested songs already present in a playlist.
     ///
-    /// Spotify has no membership endpoint for playlists, so walk its pages
-    /// until every requested URI has been found or the playlist ends.
+    /// Spotify has no membership endpoint for playlists, so fetch page 0 first
+    /// to learn the total length and then scan remaining pages with bounded
+    /// parallelism until every requested URI has been found or the playlist ends.
     pub async fn playlist_duplicates(&self, id: &str, uris: &[String]) -> Result<Vec<String>> {
-        let wanted: HashSet<&str> = uris.iter().map(String::as_str).collect();
-        if wanted.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut found = HashSet::new();
-        let mut offset = 0;
-        loop {
-            let page = self.playlist_items(id, offset, 50).await?;
+        use futures_util::StreamExt as _;
+
+        fn collect_matching_uris(
+            page: &Page<PlaylistItem>,
+            wanted: &HashSet<&str>,
+            found: &mut HashSet<String>,
+        ) {
             for uri in page
                 .items
                 .iter()
@@ -1036,14 +1037,75 @@ impl ApiClient {
                     found.insert(uri.to_string());
                 }
             }
-            if found.len() == wanted.len() {
+        }
+
+        let wanted: HashSet<&str> = uris.iter().map(String::as_str).collect();
+        if wanted.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut found = HashSet::new();
+        let first_page = self.playlist_items(id, 0, 50).await?;
+        collect_matching_uris(&first_page, &wanted, &mut found);
+
+        let mut next_wave = if found.len() == wanted.len() {
+            None
+        } else {
+            first_page.next_offset().map(|start| {
+                let step = first_page.limit.max(first_page.items.len() as u32);
+                (start, step, first_page.total)
+            })
+        };
+
+        while let Some((wave_start, step, total)) = next_wave.take() {
+            if step == 0 || wave_start >= total {
                 break;
             }
-            let Some(next) = page.next_offset() else {
+            let mut offsets = Vec::new();
+            let mut cursor = wave_start;
+            while cursor < total {
+                offsets.push(cursor);
+                let Some(next) = cursor.checked_add(step) else {
+                    break;
+                };
+                cursor = next;
+            }
+            if offsets.is_empty() {
                 break;
-            };
-            offset = next;
+            }
+
+            let mut highest_page: Option<(u32, Page<PlaylistItem>)> = None;
+            let mut pages = futures_util::stream::iter(offsets)
+                .map(|offset| async move { (offset, self.playlist_items(id, offset, 50).await) })
+                .buffer_unordered(PLAYLIST_DUPLICATES_CONCURRENCY);
+
+            while let Some((offset, page)) = pages.next().await {
+                let page = page?;
+                collect_matching_uris(&page, &wanted, &mut found);
+                if found.len() == wanted.len() {
+                    return Ok(uris
+                        .iter()
+                        .filter(|uri| found.contains(uri.as_str()))
+                        .cloned()
+                        .collect());
+                }
+                if highest_page
+                    .as_ref()
+                    .is_none_or(|(highest_offset, _)| offset > *highest_offset)
+                {
+                    highest_page = Some((offset, page));
+                }
+            }
+
+            if let Some((highest_offset, page)) = highest_page
+                && let Some(next_start) = page.next_offset()
+                && next_start > highest_offset
+                && next_start < page.total
+            {
+                let next_step = page.limit.max(page.items.len() as u32);
+                next_wave = Some((next_start, next_step, page.total));
+            }
         }
+
         Ok(uris
             .iter()
             .filter(|uri| found.contains(uri.as_str()))
@@ -2385,5 +2447,370 @@ mod tests {
         assert!(!is_transport_retryable(&Method::POST, "/playlists/1/tracks"));
         assert!(!is_transport_retryable(&Method::DELETE, "/me/tracks"));
         assert!(!is_transport_retryable(&Method::PUT, "/playlists/1/tracks"));
+    }
+
+    struct MockPlaylistStats {
+        requests: AtomicUsize,
+        in_flight: AtomicUsize,
+        peak_in_flight: AtomicUsize,
+    }
+
+    impl MockPlaylistStats {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                requests: AtomicUsize::new(0),
+                in_flight: AtomicUsize::new(0),
+                peak_in_flight: AtomicUsize::new(0),
+            })
+        }
+    }
+
+    fn parse_query_u32(request: &str, key: &str) -> Option<u32> {
+        let target = request.lines().next()?.split_whitespace().nth(1)?;
+        let query = target.split_once('?')?.1;
+        query.split('&').find_map(|pair| {
+            let (k, v) = pair.split_once('=')?;
+            (k == key).then(|| v.parse().ok()).flatten()
+        })
+    }
+
+    fn playlist_page_json(
+        offset: u32,
+        limit: u32,
+        total: u32,
+        has_next: bool,
+        uris: &[String],
+    ) -> String {
+        let items: Vec<Value> = uris
+            .iter()
+            .map(|uri| json!({ "item": { "type": "track", "uri": uri } }))
+            .collect();
+        let next = has_next.then(|| {
+            format!(
+                "https://api.spotify.com/v1/playlists/pl1/items?offset={}&limit={limit}",
+                offset + limit
+            )
+        });
+        json!({
+            "items": items,
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "next": next,
+        })
+        .to_string()
+    }
+
+    async fn spawn_mock_playlist_server<F>(
+        handler: F,
+    ) -> (String, Arc<MockPlaylistStats>, tokio::task::JoinHandle<()>)
+    where
+        F: Fn(u32, u32) -> (u16, Duration, String) + Send + Sync + 'static,
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let stats = MockPlaylistStats::new();
+        let server_stats = Arc::clone(&stats);
+        let handler = Arc::new(handler);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let stats = Arc::clone(&server_stats);
+                let handler = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = socket.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let request = String::from_utf8_lossy(&buf[..n]);
+                    let offset = parse_query_u32(&request, "offset").unwrap_or(0);
+                    let limit = parse_query_u32(&request, "limit").unwrap_or(50);
+
+                    stats.requests.fetch_add(1, Ordering::SeqCst);
+                    let current = stats.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    stats.peak_in_flight.fetch_max(current, Ordering::SeqCst);
+
+                    let (status, delay, body) = handler(offset, limit);
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    stats.in_flight.fetch_sub(1, Ordering::SeqCst);
+
+                    let reason = match status {
+                        200 => "OK",
+                        403 => "Forbidden",
+                        _ => "Internal Server Error",
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+
+        (base_url, stats, server)
+    }
+
+    #[tokio::test]
+    async fn playlist_duplicates_fetches_20_pages_with_bounded_parallelism() {
+        let total_pages = 20u32;
+        let page_size = 50u32;
+        let total_tracks = total_pages * page_size;
+        let per_page_delay = Duration::from_millis(30);
+
+        let (base_url, stats, server) = spawn_mock_playlist_server(move |offset, limit| {
+            let uris: Vec<String> = (offset..offset + page_size)
+                .map(|i| format!("spotify:track:{i}"))
+                .collect();
+            let has_next = offset + limit < total_tracks;
+            (
+                200,
+                per_page_delay,
+                playlist_page_json(offset, limit, total_tracks, has_next, &uris),
+            )
+        })
+        .await;
+
+        let client = client_with_token(Some(base_url), "test");
+        let wanted = vec!["spotify:track:missing".to_string()];
+
+        // Measure sequential baseline (before): 20 pages fetched one at a time.
+        let seq_started = Instant::now();
+        let mut seq_offset = 0;
+        loop {
+            let page = client
+                .playlist_items("pl1", seq_offset, page_size)
+                .await
+                .unwrap();
+            let Some(next) = page.next_offset() else {
+                break;
+            };
+            seq_offset = next;
+        }
+        let sequential_elapsed = seq_started.elapsed();
+        assert_eq!(stats.requests.load(Ordering::SeqCst), total_pages as usize);
+        assert_eq!(stats.peak_in_flight.load(Ordering::SeqCst), 1);
+
+        // Measure bounded-parallel duplicate scan (after).
+        stats.requests.store(0, Ordering::SeqCst);
+        stats.peak_in_flight.store(0, Ordering::SeqCst);
+        let par_started = Instant::now();
+        let found = client.playlist_duplicates("pl1", &wanted).await.unwrap();
+        let parallel_elapsed = par_started.elapsed();
+        server.abort();
+
+        eprintln!(
+            "playlist_duplicates 20-page (1000 tracks) benchmark: sequential={sequential_elapsed:?}, parallel={parallel_elapsed:?}, speedup={:.2}x",
+            sequential_elapsed.as_secs_f64() / parallel_elapsed.as_secs_f64()
+        );
+
+        assert!(found.is_empty());
+        assert_eq!(stats.requests.load(Ordering::SeqCst), total_pages as usize);
+        let peak = stats.peak_in_flight.load(Ordering::SeqCst);
+        assert!(
+            peak > 1 && peak <= PLAYLIST_DUPLICATES_CONCURRENCY,
+            "expected peak concurrency in 2..={PLAYLIST_DUPLICATES_CONCURRENCY}, got {peak}"
+        );
+        // Sequential 20 pages takes ~20 * 30ms = 600ms; bounded parallelism
+        // of 4 takes ~1 + ceil(19/4) = 6 rounds (~180ms).
+        assert!(
+            parallel_elapsed < sequential_elapsed / 2,
+            "expected parallel scan ({parallel_elapsed:?}) to beat half of sequential scan ({sequential_elapsed:?})"
+        );
+    }
+
+    #[tokio::test]
+    async fn playlist_duplicates_early_exit_stops_scheduling_extra_pages() {
+        let total_tracks = 1000u32;
+        let (base_url, stats, server) = spawn_mock_playlist_server(move |offset, limit| {
+            let uris: Vec<String> = (offset..offset + 50)
+                .map(|i| format!("spotify:track:{i}"))
+                .collect();
+            let has_next = offset + limit < total_tracks;
+            (
+                200,
+                Duration::from_millis(10),
+                playlist_page_json(offset, limit, total_tracks, has_next, &uris),
+            )
+        })
+        .await;
+
+        let client = client_with_token(Some(base_url), "test");
+
+        // Hit on page 0 stops immediately without scheduling any remaining page.
+        let found_page0 = client
+            .playlist_duplicates("pl1", &["spotify:track:5".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(found_page0, vec!["spotify:track:5"]);
+        assert_eq!(stats.requests.load(Ordering::SeqCst), 1);
+
+        // Hit on page 1 stops after the first bounded wave instead of scanning all 20 pages.
+        stats.requests.store(0, Ordering::SeqCst);
+        let found_page1 = client
+            .playlist_duplicates("pl1", &["spotify:track:55".to_string()])
+            .await
+            .unwrap();
+        server.abort();
+        assert_eq!(found_page1, vec!["spotify:track:55"]);
+        let requests = stats.requests.load(Ordering::SeqCst);
+        assert!(
+            requests <= 1 + PLAYLIST_DUPLICATES_CONCURRENCY,
+            "expected early exit to schedule at most {} requests, got {requests}",
+            1 + PLAYLIST_DUPLICATES_CONCURRENCY
+        );
+    }
+
+    #[tokio::test]
+    async fn playlist_duplicates_propagates_errors_and_stops_scheduling() {
+        let total_tracks = 1000u32;
+        let (base_url, stats, server) = spawn_mock_playlist_server(move |offset, limit| {
+            if offset == 100 {
+                return (
+                    403,
+                    Duration::from_millis(5),
+                    r#"{"error":{"status":403,"message":"forbidden"}}"#.to_string(),
+                );
+            }
+            let uris: Vec<String> = (offset..offset + 50)
+                .map(|i| format!("spotify:track:{i}"))
+                .collect();
+            let has_next = offset + limit < total_tracks;
+            (
+                200,
+                Duration::from_millis(25),
+                playlist_page_json(offset, limit, total_tracks, has_next, &uris),
+            )
+        })
+        .await;
+
+        let client = client_with_token(Some(base_url), "test");
+        let err = client
+            .playlist_duplicates("pl1", &["spotify:track:missing".to_string()])
+            .await
+            .unwrap_err();
+        server.abort();
+
+        assert_eq!(err.status(), Some(403));
+        let requests = stats.requests.load(Ordering::SeqCst);
+        assert!(
+            requests <= 1 + PLAYLIST_DUPLICATES_CONCURRENCY,
+            "expected error to stop scheduling remaining pages, got {requests} requests"
+        );
+    }
+
+    #[tokio::test]
+    async fn playlist_duplicates_preserves_input_order_and_duplicates() {
+        let total_tracks = 300u32;
+        let (base_url, _stats, server) = spawn_mock_playlist_server(move |offset, limit| {
+            // Return later pages faster than earlier pages so completions arrive out of order.
+            let delay = Duration::from_millis(u64::from(total_tracks - offset) / 10);
+            let uris: Vec<String> = (offset..offset + 50)
+                .map(|i| format!("spotify:track:{i}"))
+                .collect();
+            let has_next = offset + limit < total_tracks;
+            (
+                200,
+                delay,
+                playlist_page_json(offset, limit, total_tracks, has_next, &uris),
+            )
+        })
+        .await;
+
+        let client = client_with_token(Some(base_url), "test");
+        let uris = vec![
+            "spotify:track:250".to_string(),
+            "spotify:track:missing".to_string(),
+            "spotify:track:10".to_string(),
+            "spotify:track:250".to_string(),
+            "spotify:track:125".to_string(),
+        ];
+        let found = client.playlist_duplicates("pl1", &uris).await.unwrap();
+        server.abort();
+
+        assert_eq!(
+            found,
+            vec![
+                "spotify:track:250",
+                "spotify:track:10",
+                "spotify:track:250",
+                "spotify:track:125",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn playlist_duplicates_handles_empty_total_and_mid_scan_growth() {
+        // Case 1: total == 0 even if `next` is set must not schedule extra requests.
+        let (base_url, stats, server) = spawn_mock_playlist_server(move |offset, limit| {
+            (
+                200,
+                Duration::ZERO,
+                playlist_page_json(offset, limit, 0, true, &[]),
+            )
+        })
+        .await;
+        let client = client_with_token(Some(base_url), "test");
+        let found = client
+            .playlist_duplicates("pl1", &["spotify:track:0".to_string()])
+            .await
+            .unwrap();
+        server.abort();
+        assert!(found.is_empty());
+        assert_eq!(stats.requests.load(Ordering::SeqCst), 1);
+
+        // Case 2: first_next >= total even if `next` is set must not schedule extra requests.
+        let (base_url, stats, server) = spawn_mock_playlist_server(move |offset, limit| {
+            let uris: Vec<String> = (offset..offset + 50)
+                .map(|i| format!("spotify:track:{i}"))
+                .collect();
+            (
+                200,
+                Duration::ZERO,
+                playlist_page_json(offset, limit, 50, true, &uris),
+            )
+        })
+        .await;
+        let client = client_with_token(Some(base_url), "test");
+        let found = client
+            .playlist_duplicates("pl1", &["spotify:track:missing".to_string()])
+            .await
+            .unwrap();
+        server.abort();
+        assert!(found.is_empty());
+        assert_eq!(stats.requests.load(Ordering::SeqCst), 1);
+
+        // Case 3: playlist grows from 150 to 200 while wave 1 is in flight.
+        let (base_url, stats, server) = spawn_mock_playlist_server(move |offset, limit| {
+            let total = if offset >= 100 { 200 } else { 150 };
+            let uris: Vec<String> = (offset..offset + 50)
+                .map(|i| format!("spotify:track:{i}"))
+                .collect();
+            let has_next = offset + limit < total;
+            (
+                200,
+                Duration::from_millis(5),
+                playlist_page_json(offset, limit, total, has_next, &uris),
+            )
+        })
+        .await;
+        let client = client_with_token(Some(base_url), "test");
+        let found = client
+            .playlist_duplicates("pl1", &["spotify:track:175".to_string()])
+            .await
+            .unwrap();
+        server.abort();
+        assert_eq!(found, vec!["spotify:track:175"]);
+        assert_eq!(stats.requests.load(Ordering::SeqCst), 4);
     }
 }
