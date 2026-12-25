@@ -89,18 +89,71 @@ impl Receiver {
     }
 
     /// Builds a direct receiver URL, including brackets for IPv6 literals.
-    fn url(&self, query: &str) -> String {
+    fn url(&self, query: &str) -> Result<String> {
+        let path = validate_cpath(&self.path)?;
         let host = match self.address {
             std::net::IpAddr::V6(address) => format!("[{address}]"),
             std::net::IpAddr::V4(address) => address.to_string(),
         };
-        let path = if self.path.starts_with('/') {
-            self.path.clone()
-        } else {
-            format!("/{}", self.path)
-        };
-        format!("http://{host}:{}{path}{query}", self.port)
+        Ok(format!("http://{host}:{}{path}{query}", self.port))
     }
+}
+
+/// Returns true only for private LAN unicast addresses: RFC 1918 IPv4
+/// (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) and IPv6 unique local
+/// addresses (`fc00::/7`). Rejects loopback, unspecified, link-local,
+/// multicast, broadcast, documentation, and public routable addresses.
+pub(crate) fn is_private_lan_ip(address: std::net::IpAddr) -> bool {
+    match address {
+        std::net::IpAddr::V4(ip) => ip.is_private(),
+        std::net::IpAddr::V6(ip) => ip.is_unique_local(),
+    }
+}
+
+fn ensure_private_lan_ip(address: std::net::IpAddr) -> Result<()> {
+    if is_private_lan_ip(address) {
+        Ok(())
+    } else {
+        bail!("refusing to connect to non-private receiver address {address}")
+    }
+}
+
+/// Validates and normalizes a Zeroconf `CPath` value so it can be safely
+/// interpolated into a receiver HTTP URL path.
+fn validate_cpath(path: &str) -> Result<String> {
+    if path.is_empty() {
+        return Ok("/".to_string());
+    }
+    let normalized = if path.starts_with('/') {
+        path.to_string()
+    } else {
+        format!("/{path}")
+    };
+    if normalized.contains("//") {
+        bail!("receiver path contains empty segments");
+    }
+    if normalized.split('/').any(|segment| segment == "..") {
+        bail!("receiver path contains traversal segment");
+    }
+    if !normalized.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~')
+    }) {
+        bail!("receiver path contains disallowed characters");
+    }
+    Ok(normalized)
+}
+
+/// Builds a blocking HTTP client for local Zeroconf receivers.
+///
+/// Receiver endpoints are private LAN addresses: bypass environment/OS proxies
+/// and never follow HTTP redirects.
+pub fn http_client(timeout: Duration) -> Result<reqwest::blocking::Client> {
+    crate::http::plain_blocking_builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
+        .build()
+        .context("could not build receiver HTTP client")
 }
 
 /// What a receiver says about itself.
@@ -235,24 +288,31 @@ fn collect_events(
         };
         match receive(wait) {
             Some(mdns_sd::ServiceEvent::ServiceResolved(service)) => {
-                // Prefer IPv4: link-local IPv6 needs a scope id to dial.
+                // Prefer IPv4; allow only private LAN unicast addresses.
                 let mut addresses: Vec<std::net::IpAddr> = service
                     .get_addresses()
                     .iter()
                     .map(|scoped| scoped.to_ip_addr())
                     .collect();
                 addresses.sort_by_key(|address| address.is_ipv6());
-                let Some(address) = addresses.into_iter().find(|address| match address {
-                    std::net::IpAddr::V6(address) => !address.is_unicast_link_local(),
-                    std::net::IpAddr::V4(_) => true,
-                }) else {
+                let Some(address) = addresses
+                    .into_iter()
+                    .find(|address| is_private_lan_ip(*address))
+                else {
                     continue;
                 };
-                let path = service
-                    .get_property_val_str("CPath")
-                    .filter(|path| !path.is_empty())
-                    .unwrap_or("/")
-                    .to_string();
+                let path = if cast {
+                    "/".to_string()
+                } else {
+                    let raw_path = service
+                        .get_property_val_str("CPath")
+                        .filter(|path| !path.is_empty())
+                        .unwrap_or("/");
+                    let Ok(path) = validate_cpath(raw_path) else {
+                        continue;
+                    };
+                    path
+                };
                 let (name, device_id) = if cast {
                     // Cast instance names are opaque ids; `fn` is the name.
                     let Some(name) = service.get_property_val_str("fn") else {
@@ -335,6 +395,7 @@ pub fn merge_discovered(current: &mut Vec<Receiver>, discovered: Vec<Receiver>) 
 
 /// Asks a receiver to describe itself.
 pub fn get_info(http: &reqwest::blocking::Client, receiver: &Receiver) -> Result<Info> {
+    ensure_private_lan_ip(receiver.address)?;
     get_info_with_timeout(http, receiver, HTTP_TIMEOUT)
 }
 
@@ -343,8 +404,9 @@ fn get_info_with_timeout(
     receiver: &Receiver,
     timeout: Duration,
 ) -> Result<Info> {
+    let url = receiver.url("?action=getInfo")?;
     let response = http
-        .get(receiver.url("?action=getInfo"))
+        .get(url)
         .timeout(timeout)
         .send()
         .context("receiver did not answer")?;
@@ -358,10 +420,20 @@ fn get_info_with_timeout(
 /// only reads device information; account credentials are sent on selection.
 /// Four probes run at a time, with two seconds per probe and six overall.
 pub fn resolve_receivers(receivers: Vec<Receiver>) -> Result<Vec<Receiver>> {
+    resolve_receivers_checked(receivers, is_private_lan_ip)
+}
+
+fn resolve_receivers_checked(
+    receivers: Vec<Receiver>,
+    allow_ip: impl Fn(std::net::IpAddr) -> bool,
+) -> Result<Vec<Receiver>> {
     // Cast devices answer no HTTP probe: asking one about itself means
     // launching Spotify on it, which waits until the user picks it.
-    let (cast, receivers): (Vec<_>, Vec<_>) = receivers.into_iter().partition(|r| r.cast);
-    let http = crate::http::plain_blocking_builder().no_proxy().build()?;
+    let (cast, receivers): (Vec<_>, Vec<_>) = receivers
+        .into_iter()
+        .filter(|r| allow_ip(r.address) && (r.cast || validate_cpath(&r.path).is_ok()))
+        .partition(|r| r.cast);
+    let http = http_client(HTTP_TIMEOUT)?;
     let pending = std::sync::Mutex::new(receivers.into_iter());
     let found = std::sync::Mutex::new(HashMap::new());
     let deadline = std::time::Instant::now() + Duration::from_secs(6);
@@ -426,6 +498,8 @@ pub fn add_user(
     credentials: &Credentials,
     our_name: &str,
 ) -> Result<()> {
+    ensure_private_lan_ip(receiver.address)?;
+    let url = receiver.url("")?;
     let (blob, client_key) = login_blob(credentials, &info.device_id, &info.public_key)?;
     let our_device_id = hex(&Sha1::digest(our_name.as_bytes()));
     let form = [
@@ -447,11 +521,14 @@ pub fn add_user(
         ("deviceId", our_device_id),
     ];
     let response = http
-        .post(receiver.url(""))
+        .post(url)
         .timeout(HTTP_TIMEOUT)
         .form(&form)
         .send()
         .context("receiver did not accept the connection")?;
+    if !response.status().is_success() {
+        bail!("receiver answered {}", response.status());
+    }
     let reply: AddUserReply = response
         .json()
         .context("receiver sent an unreadable reply")?;
@@ -650,7 +727,7 @@ mod tests {
             crate::cast::SERVICE,
             "speaker",
             "speaker.local.",
-            "192.0.2.1",
+            "192.168.1.1",
             8009,
             [("fn", "Living room")].as_slice(),
         )
@@ -685,7 +762,7 @@ mod tests {
                 crate::cast::SERVICE,
                 "speaker",
                 "speaker.local.",
-                "192.0.2.1",
+                "192.168.1.1",
                 port,
                 [("fn", "Living room")].as_slice(),
             )
@@ -718,7 +795,7 @@ mod tests {
                 crate::cast::SERVICE,
                 &format!("speaker-{index}"),
                 "speaker.local.",
-                "192.0.2.1",
+                "192.168.1.1",
                 8009,
                 [("fn", "Speaker")].as_slice(),
             )
@@ -774,7 +851,7 @@ mod tests {
                 crate::cast::SERVICE,
                 &format!("speaker-{index}"),
                 "speaker.local.",
-                "192.0.2.1",
+                "192.168.1.1",
                 8009,
                 [("fn", "Speaker")].as_slice(),
             )
@@ -805,7 +882,7 @@ mod tests {
         );
         let mut rows = found;
         let mut later = rows[0].clone();
-        later.address = "192.0.2.2".parse().unwrap();
+        later.address = "192.168.1.2".parse().unwrap();
         merge_discovered(&mut rows, vec![later]);
         assert_eq!(
             rows.len(),
@@ -869,11 +946,11 @@ mod tests {
 
     #[test]
     fn cast_devices_are_offered_without_an_http_probe() {
-        // TEST-NET-1: nothing answers there, so a probe would drop it.
+        // Private LAN IP with no HTTP server: Cast rows skip HTTP probing.
         let device = Receiver {
             name: "nest audio".into(),
             device_id: Some(crate::cast::device_id("nest audio")),
-            address: "192.0.2.1".parse().unwrap(),
+            address: "192.168.1.1".parse().unwrap(),
             port: 8009,
             path: "/".into(),
             cast: true,
@@ -932,7 +1009,7 @@ mod tests {
             cast: false,
         };
         assert_eq!(
-            receiver.url("?action=getInfo"),
+            receiver.url("?action=getInfo").unwrap(),
             "http://192.168.8.166:5907/?action=getInfo"
         );
         let receiver = Receiver {
@@ -941,7 +1018,7 @@ mod tests {
             cast: false,
             ..receiver
         };
-        assert_eq!(receiver.url(""), "http://[fe80::1]:5907/zc");
+        assert_eq!(receiver.url("").unwrap(), "http://[fe80::1]:5907/zc");
     }
     #[test]
     fn receiver_probes_bypass_an_environment_proxy() {
@@ -1036,7 +1113,7 @@ mod tests {
             .into();
         // Cast on a Connect receiver's address is that speaker again; the
         // same name elsewhere is another speaker.
-        for address in ["127.0.0.1", "192.0.2.1"] {
+        for address in ["127.0.0.1", "192.168.1.2"] {
             receivers.push(Receiver {
                 name: "Living Room".into(),
                 device_id: Some(crate::cast::device_id("Living Room")),
@@ -1046,15 +1123,16 @@ mod tests {
                 cast: true,
             });
         }
-        let (cast, resolved): (Vec<_>, Vec<_>) = resolve_receivers(receivers)
-            .unwrap()
-            .into_iter()
-            .partition(|receiver| receiver.cast);
+        let (cast, resolved): (Vec<_>, Vec<_>) =
+            resolve_receivers_checked(receivers, |ip| is_private_lan_ip(ip) || ip.is_loopback())
+                .unwrap()
+                .into_iter()
+                .partition(|receiver| receiver.cast);
         server.join().unwrap();
         assert_eq!(cast.len(), 1);
         assert_eq!(
             cast[0].address,
-            "192.0.2.1".parse::<std::net::IpAddr>().unwrap()
+            "192.168.1.2".parse::<std::net::IpAddr>().unwrap()
         );
         assert_eq!(
             resolved.len(),
@@ -1075,6 +1153,260 @@ mod tests {
             resolved
                 .iter()
                 .any(|receiver| receiver.device_id.as_deref() == Some("two"))
+        );
+    }
+
+    #[test]
+    fn collect_events_rejects_non_private_lan_ips_and_accepts_private_lan_ips() {
+        let disallowed = [
+            "127.0.0.1",
+            "::1",
+            "169.254.169.254",
+            "fe80::1",
+            "0.0.0.0",
+            "::",
+            "224.0.0.251",
+            "255.255.255.255",
+            "192.0.2.1",
+            "8.8.8.8",
+            "2001:4860:4860::8888",
+        ];
+        let allowed = ["10.0.0.5", "172.16.0.5", "192.168.1.5", "fd00::1"];
+
+        let mut events: Vec<mdns_sd::ServiceEvent> = disallowed
+            .iter()
+            .enumerate()
+            .map(|(i, ip)| {
+                let service = mdns_sd::ServiceInfo::new(
+                    SERVICE,
+                    &format!("bad-{i}"),
+                    "bad.local.",
+                    *ip,
+                    1400,
+                    [("CPath", "/spotifyzc")].as_slice(),
+                )
+                .unwrap()
+                .as_resolved_service();
+                mdns_sd::ServiceEvent::ServiceResolved(Box::new(service))
+            })
+            .collect();
+
+        for (i, ip) in allowed.iter().enumerate() {
+            let service = mdns_sd::ServiceInfo::new(
+                SERVICE,
+                &format!("good-{i}"),
+                "good.local.",
+                *ip,
+                1400,
+                [("CPath", "/spotifyzc")].as_slice(),
+            )
+            .unwrap()
+            .as_resolved_service();
+            events.push(mdns_sd::ServiceEvent::ServiceResolved(Box::new(service)));
+        }
+
+        let mut iter = events.into_iter();
+        let found = collect_events(
+            std::time::Instant::now() + Duration::from_secs(30),
+            false,
+            |_| iter.next(),
+            |_| {},
+        );
+        let found_ips: Vec<std::net::IpAddr> = found.iter().map(|r| r.address).collect();
+        assert_eq!(found_ips.len(), allowed.len());
+        for ip in allowed {
+            let parsed: std::net::IpAddr = ip.parse().unwrap();
+            assert!(
+                found_ips.contains(&parsed),
+                "expected private LAN IP {ip} to be accepted"
+            );
+        }
+        for ip in disallowed {
+            let parsed: std::net::IpAddr = ip.parse().unwrap();
+            assert!(
+                !found_ips.contains(&parsed),
+                "expected non-private IP {ip} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn receiver_url_and_collect_events_reject_unsafe_cpath() {
+        let base = Receiver {
+            name: "Speaker".into(),
+            device_id: None,
+            address: "192.168.1.10".parse().unwrap(),
+            port: 1400,
+            path: "/".into(),
+            cast: false,
+        };
+        assert_eq!(
+            Receiver {
+                path: "zc".into(),
+                ..base.clone()
+            }
+            .url("?action=getInfo")
+            .unwrap(),
+            "http://192.168.1.10:1400/zc?action=getInfo"
+        );
+        assert_eq!(
+            Receiver {
+                path: "/spotifyzc".into(),
+                ..base.clone()
+            }
+            .url("")
+            .unwrap(),
+            "http://192.168.1.10:1400/spotifyzc"
+        );
+
+        let invalid_paths = [
+            "/zc?injected=1",
+            "/zc#fragment",
+            "/zc\\evil",
+            "/zc path",
+            "/zc\r\nHost: evil",
+            "/../secret",
+            "../secret",
+            "/a/../b",
+            "//evil.example/path",
+            "/%2e%2e/secret",
+        ];
+        for bad in invalid_paths {
+            let receiver = Receiver {
+                path: bad.into(),
+                ..base.clone()
+            };
+            assert!(
+                receiver.url("?action=getInfo").is_err(),
+                "expected Receiver::url to reject CPath {bad:?}"
+            );
+        }
+
+        let mut events: Vec<mdns_sd::ServiceEvent> = invalid_paths
+            .iter()
+            .enumerate()
+            .map(|(i, bad)| {
+                let service = mdns_sd::ServiceInfo::new(
+                    SERVICE,
+                    &format!("bad-path-{i}"),
+                    "speaker.local.",
+                    "192.168.1.10",
+                    1400,
+                    [("CPath", *bad)].as_slice(),
+                )
+                .unwrap()
+                .as_resolved_service();
+                mdns_sd::ServiceEvent::ServiceResolved(Box::new(service))
+            })
+            .collect();
+
+        let good_service = mdns_sd::ServiceInfo::new(
+            SERVICE,
+            "good-path",
+            "speaker.local.",
+            "192.168.1.10",
+            1400,
+            [("CPath", "zc")].as_slice(),
+        )
+        .unwrap()
+        .as_resolved_service();
+        events.push(mdns_sd::ServiceEvent::ServiceResolved(Box::new(
+            good_service,
+        )));
+
+        let mut iter = events.into_iter();
+        let found = collect_events(
+            std::time::Instant::now() + Duration::from_secs(30),
+            false,
+            |_| iter.next(),
+            |_| {},
+        );
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "good-path");
+        assert_eq!(found[0].path, "/zc");
+    }
+
+    #[test]
+    fn resolve_receivers_rejects_loopback_and_non_private_ips() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+
+        let receivers: Vec<Receiver> = [
+            ("127.0.0.1", false),
+            ("::1", false),
+            ("169.254.169.254", false),
+            ("0.0.0.0", false),
+            ("8.8.8.8", false),
+            ("127.0.0.1", true),
+            ("169.254.169.254", true),
+            ("8.8.8.8", true),
+        ]
+        .into_iter()
+        .map(|(ip, cast)| Receiver {
+            name: format!("Receiver-{ip}"),
+            device_id: None,
+            address: ip.parse().unwrap(),
+            port,
+            path: "/".into(),
+            cast,
+        })
+        .collect();
+
+        let resolved = resolve_receivers(receivers).unwrap();
+        assert!(resolved.is_empty());
+        assert!(
+            matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+            "resolve_receivers must not connect to loopback addresses"
+        );
+    }
+
+    #[test]
+    fn get_info_with_timeout_does_not_follow_redirects() {
+        use std::io::{BufRead, Write};
+
+        let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_port = target.local_addr().unwrap().port();
+        target.set_nonblocking(true).unwrap();
+
+        let redirector = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let redirector_port = redirector.local_addr().unwrap().port();
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = redirector.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut line = String::new();
+            std::io::BufReader::new(&mut stream)
+                .read_line(&mut line)
+                .unwrap();
+            write!(
+                stream,
+                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{target_port}/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+        });
+
+        let receiver = Receiver {
+            name: "Redirector".into(),
+            device_id: None,
+            address: "127.0.0.1".parse().unwrap(),
+            port: redirector_port,
+            path: "/".into(),
+            cast: false,
+        };
+        let client = http_client(Duration::from_secs(2)).unwrap();
+        let err = get_info_with_timeout(&client, &receiver, Duration::from_secs(2)).unwrap_err();
+        server.join().unwrap();
+
+        assert!(
+            err.to_string().contains("302"),
+            "expected 302 error, got: {err}"
+        );
+        assert!(
+            matches!(target.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+            "Zeroconf HTTP client must not follow redirects"
         );
     }
 }

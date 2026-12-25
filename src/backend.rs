@@ -4622,13 +4622,7 @@ impl Worker {
                     return Err("Sign-in changed before receiver activation.".into());
                 }
                 let credentials = credentials.ok_or_else(|| "Enable playback on this computer first, so there is an account to hand over".to_string())?;
-                let http = crate::http::plain_blocking_builder()
-                    // Receiver endpoints are private LAN addresses. Keep
-                    // them off environment and OS proxies even when System
-                    // mode is active.
-                    .no_proxy()
-                    .timeout(std::time::Duration::from_secs(8))
-                    .build()
+                let http = crate::zeroconf::http_client(std::time::Duration::from_secs(8))
                     .map_err(|error| error.to_string())?;
                 let info = crate::zeroconf::get_info(&http, &receiver)
                     .map_err(|error| error.to_string())?;
@@ -4669,6 +4663,12 @@ impl Worker {
             let name = receiver.name.clone();
             let result = (|| -> Result<(), String> {
                 let session = session.ok_or_else(|| "Enable playback on this computer first, so there is an account to hand over".to_string())?;
+                if !crate::zeroconf::is_private_lan_ip(receiver.address) {
+                    return Err(
+                        "Refusing to connect to a receiver outside the private local network."
+                            .into(),
+                    );
+                }
                 crate::cast::start(receiver.address, receiver.port, &name, |client, device| {
                     let token =
                         runtime.block_on(crate::cast::device_token(&session, client, device))?;
