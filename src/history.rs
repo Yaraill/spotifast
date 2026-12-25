@@ -335,7 +335,7 @@ fn play_local_datetime(
 ) -> Option<(jiff::civil::Date, Option<u8>)> {
     let at = play.played_at.as_deref()?;
     if let Ok(ts) = at.parse::<jiff::Timestamp>() {
-        let zoned = ts.to_zoned(tz.clone());
+        let zoned = ts.to_zoned_datetime(tz.clone());
         Some((zoned.date(), Some(zoned.hour() as u8)))
     } else {
         let date = at.get(..10)?.parse::<jiff::civil::Date>().ok()?;
@@ -1414,7 +1414,7 @@ mod tests {
     #[test]
     fn stats_for_date_in_sums_duration_for_local_date() {
         let now = jiff::Timestamp::now();
-        let local_today = now.to_zoned(jiff::tz::TimeZone::system()).date();
+        let local_today = now.to_zoned_datetime(jiff::tz::TimeZone::system()).date();
         let yesterday = local_today.yesterday().unwrap();
         let plays = vec![
             PlayHistory {

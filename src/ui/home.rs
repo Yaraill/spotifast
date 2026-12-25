@@ -237,7 +237,7 @@ fn shelf_is_visible(app: &App, id: HomeShelfId) -> bool {
                         app.audiobook_shows.contains(&show.uri)
                             || app.is_saved(&show.uri) == Some(false)
                     },
-                    jiff::Zoned::now().date(),
+                    jiff::ZonedDateTime::now().date(),
                 )
                 .is_empty()
         }
@@ -1877,7 +1877,7 @@ fn paint_badge(
 fn bento_pulse(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     let locale = app.locale;
-    let today = jiff::Zoned::now().date();
+    let today = jiff::ZonedDateTime::now().date();
     let show_yesterday = app.pulse_yesterday;
     let (day_label, (day_count, day_ms), day_tooltip) = if show_yesterday {
         (
@@ -2420,7 +2420,13 @@ fn quick_access_grid(
                     .is_some_and(|u| app.playing_context_uri().as_deref() == Some(u));
                 let playing_here = context_here && app.believed_playing();
                 let (rect, response) =
-                    ui.allocate_exact_size(vec2(tile_width, tile_height), Sense::click());
+                    ui.allocate_exact_size(vec2(tile_width, tile_height), Sense::click_and_drag());
+                if let Some(uri) = uri
+                    .as_deref()
+                    .filter(|uri| crate::util::uri_kind(uri) == Some("album"))
+                {
+                    widgets::set_album_drag(ui.ctx(), &response, uri, name, image.as_deref());
+                }
                 if ui.is_rect_visible(rect) {
                     let hovered = ui.rect_contains_pointer(rect);
                     let fill = if hovered {
@@ -2684,6 +2690,13 @@ fn release_card(app: &mut App, ui: &mut egui::Ui, album: &Album) {
         &subtitle,
         widgets::CardCover::square(playing_here),
     );
+    widgets::set_album_drag(
+        ui.ctx(),
+        &card.response,
+        &album.uri,
+        &album.name,
+        pick_image(&album.images, card_art),
+    );
     if card.play {
         if context_here {
             app.actions.push(Action::TogglePlay);
@@ -2941,7 +2954,7 @@ fn podcasts(app: &mut App, ui: &mut egui::Ui) {
     let episodes = podcast_episodes(
         &app.home.podcasts,
         |show| app.audiobook_shows.contains(&show.uri) || app.is_saved(&show.uri) == Some(false),
-        jiff::Zoned::now().date(),
+        jiff::ZonedDateTime::now().date(),
     );
     if episodes.is_empty() {
         return;
@@ -2954,7 +2967,14 @@ fn podcasts(app: &mut App, ui: &mut egui::Ui) {
         &gettext(app.locale, "Your podcasts"),
         |ui| {
             for (show, episode, reason) in &episodes {
+                // Only the podcast's paying subscribers can play it (#1361).
+                let locked = app.is_subscriber_only(&episode.uri);
                 let subtitle = match reason {
+                    _ if locked => {
+                        // Translators: {show} is the podcast's name.
+                        gettext(app.locale, "Subscribers only • {show}")
+                            .replace("{show}", &show.name)
+                    }
                     EpisodeReason::Continue { left_ms } => {
                         // Translators: {time} is the time left in an episode, such as 12 min; {show} is the podcast's name.
                         gettext(app.locale, "{time} left • {show}")
@@ -2977,7 +2997,10 @@ fn podcasts(app: &mut App, ui: &mut egui::Ui) {
                         .or_else(|| pick_image(&show.images, card_art)),
                     &episode.name,
                     &subtitle,
-                    widgets::CardCover::square(false),
+                    widgets::CardCover {
+                        playable: !locked,
+                        ..widgets::CardCover::square(false)
+                    },
                 );
                 if card.play {
                     app.actions.push(Action::PlayEpisode {
@@ -3144,6 +3167,7 @@ fn track_list(
                 show_album: true,
                 added_at: None,
                 added_by: None,
+                added_by_id: None,
                 show_added_by: false,
                 show_plays: false,
                 compact: false,
@@ -3224,6 +3248,7 @@ fn top_tracks(app: &mut App, ui: &mut egui::Ui) {
                 show_album: true,
                 added_at: None,
                 added_by: None,
+                added_by_id: None,
                 show_added_by: false,
                 show_plays: false,
                 compact: false,

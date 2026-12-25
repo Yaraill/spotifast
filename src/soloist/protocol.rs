@@ -714,9 +714,11 @@ fn playback(state: &Value, mut device: Device, delay_ms: u32) -> Result<Playback
         is_playing: active && state["status"] == "playing",
         buffering: active && state["status"] == "buffering",
         progress_ms: Some(position_ms(&state["position"], delay_ms).unwrap_or_default()),
+        // A plain list of songs has no context. Soloist names it with a
+        // placeholder Spotify makes up, where the Web API reports none.
         context: context["uri"]
             .as_str()
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && !s.starts_with("spotify:webapi:"))
             .map(|uri| crate::api::models::Context {
                 uri: uri.into(),
                 kind: context["entity_type"].as_str().unwrap_or_default().into(),
@@ -768,6 +770,15 @@ mod tests {
         let buffering = playback(&buffering_state, Device::default(), 0).unwrap();
         assert!(!buffering.is_playing);
         assert!(buffering.buffering);
+    }
+
+    /// A list of songs plays with no context, as the Web API reports it, so
+    /// the playlist it was started from keeps its playing row (#1425).
+    #[test]
+    fn a_list_of_songs_reports_no_context() {
+        let state = json!({"is_active":true,"status":"playing","context":{"uri":"spotify:webapi:69mQf32PT0xDjXooR6bReG","entity_type":"unknown","decorations":{}}});
+        let got = playback(&state, Device::default(), 0).unwrap();
+        assert!(got.context.is_none());
     }
     #[tokio::test]
     async fn unbound_or_inactive_player_does_not_replace_remote_state() {

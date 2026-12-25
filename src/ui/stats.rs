@@ -21,7 +21,7 @@ const TRACK_ROW_COUNT: usize = 20;
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     let locale = app.locale;
-    let today = jiff::Zoned::now().date();
+    let today = jiff::ZonedDateTime::now().date();
 
     ui.add_space(12.0);
     ui.horizontal(|ui| {
