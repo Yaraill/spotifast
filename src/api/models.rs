@@ -780,6 +780,10 @@ pub struct PlaybackState {
     pub progress_ms: Option<u32>,
     #[serde(default)]
     pub is_playing: bool,
+    /// True when our local Soloist explicitly reports `"buffering"` (e.g.
+    /// loading a Lossless FLAC stream) so watchdogs wait instead of nudging.
+    #[serde(skip)]
+    pub buffering: bool,
     #[serde(default)]
     pub item: Option<PlayableItem>,
     #[serde(default)]

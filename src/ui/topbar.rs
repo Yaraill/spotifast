@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use egui::{Align, CornerRadius, Galley, Layout, Sense, Vec2, pos2, vec2};
+use egui::{Align, Galley, Layout, Sense, Vec2, pos2, vec2};
 
 use crate::api::models::pick_image;
 use crate::app::App;
@@ -132,7 +132,7 @@ fn badge(
     });
     ui.painter().rect_filled(
         rect,
-        CornerRadius::same(14),
+        palette.pill_radius(28.0),
         palette.accent.gamma_multiply(0.16),
     );
     let icon_center = if labels {

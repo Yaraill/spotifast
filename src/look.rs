@@ -13,7 +13,7 @@ use fastframe_ui::{
     ShadowColors, ShadowShape, Size, Theme, Tokens,
 };
 
-use crate::theme::{Icon, Palette, RADIUS, RADIUS_SMALL};
+use crate::theme::{Icon, Palette, RADIUS, RADIUS_SMALL, SHARP_CONTROL, SHARP_MENU, SHARP_PANEL};
 
 /// fastframe-ui's colours from a Spotifast palette.
 pub fn colors(palette: &Palette) -> Colors {
@@ -58,13 +58,19 @@ const HEIGHTS: [f32; 4] = [28.0, 30.0, 32.0, 38.0];
 /// heights, menu rows and shadows, in `palette`.
 pub fn look(palette: &Palette) -> Look {
     let colors = colors(palette);
+    let sharp = palette.sharp;
     Look::fastframe()
         .named("Spotifast")
         .with_theme(Theme::uniform("Spotifast", colors))
         .with_shape(|shape| {
-            // Controls round at 6, cards and menus at 8 (theme.rs RADIUS).
-            shape.radius = f32::from(RADIUS_SMALL + 2);
-            shape.radius_lg = f32::from(RADIUS);
+            // Controls round at 6, cards and menus at 8 (theme.rs RADIUS), or
+            // tight SHARP_* corners for sharp studio themes like Monolith.
+            shape.radius = if sharp {
+                f32::from(SHARP_CONTROL)
+            } else {
+                f32::from(RADIUS_SMALL + 2)
+            };
+            shape.radius_lg = f32::from(if sharp { SHARP_PANEL } else { RADIUS });
             let [xsmall, small, medium, large] = HEIGHTS;
             shape.controls = ControlSizes {
                 heights: PerSize::new(xsmall, small, medium, large),
@@ -89,8 +95,16 @@ pub fn look(palette: &Palette) -> Look {
             metrics.menu.icon = 16.0;
             metrics.menu.icon_gap = 10.0;
             metrics.menu.separator = 9.0;
-            metrics.popover.radius = fastframe_ui::metrics::Corner::Points(f32::from(RADIUS));
-            metrics.dialog.radius = fastframe_ui::metrics::Corner::Points(f32::from(RADIUS + 2));
+            metrics.popover.radius = fastframe_ui::metrics::Corner::Points(if sharp {
+                f32::from(SHARP_MENU)
+            } else {
+                f32::from(RADIUS)
+            });
+            metrics.dialog.radius = fastframe_ui::metrics::Corner::Points(if sharp {
+                f32::from(SHARP_PANEL)
+            } else {
+                f32::from(RADIUS + 2)
+            });
             // Settings rows sit back to back with their text at the top, as
             // Spotifast's did; the space between them is the caller's.
             metrics.settings.row_height = 0.0;
@@ -151,6 +165,12 @@ impl ButtonStyle for PlayIconStyle {
     }
 }
 
+/// Whether `visuals` are the sharp theme's: a button style is not handed the
+/// palette, but only the sharp theme's controls round this little.
+pub(crate) fn is_sharp(visuals: &egui::Visuals) -> bool {
+    visuals.widgets.inactive.corner_radius.nw <= SHARP_CONTROL
+}
+
 /// The muted rounded button of row and header actions: a surface fill
 /// that lifts on hover, inverted while selected.
 pub struct SoftStyle;
@@ -171,7 +191,18 @@ impl ButtonStyle for SoftStyle {
         } else {
             theme.foreground
         };
-        button.paint_frame(button.rect.height() / 2.0, fill, None);
+        let sharp = is_sharp(ui.visuals());
+        let radius = if sharp {
+            f32::from(SHARP_CONTROL)
+        } else {
+            button.rect.height() / 2.0
+        };
+        let border = if sharp && !state.selected {
+            Some(theme.border)
+        } else {
+            None
+        };
+        button.paint_frame(radius, fill, border);
         button.paint_content(ui, text, false);
         focus_ring(ui, button);
     }
@@ -199,5 +230,55 @@ fn focus_ring(ui: &egui::Ui, button: &ButtonConfiguration<'_>) {
     }
 }
 
+/// Crisp architectural button style used by [`crate::theme::pill_button`] when
+/// `palette.sharp` is enabled (`Monolith`): tight 4 pt corners, solid signal
+/// fill for primary actions, and a 1 pt steel border for secondary actions.
+pub struct SharpButtonStyle;
+
+impl ButtonStyle for SharpButtonStyle {
+    fn paint(&self, ui: &egui::Ui, button: &ButtonConfiguration<'_>) {
+        let theme = button.tokens();
+        let state = button.state;
+        let primary = matches!(button.role, fastframe_ui::ButtonRole::Primary);
+        let (fill, text, border) = if primary {
+            let bg = if state.pressed || state.hovered {
+                theme.primary.hover
+            } else {
+                theme.primary.background
+            };
+            (bg, theme.primary.foreground, None)
+        } else {
+            let bg = if state.selected {
+                theme.foreground
+            } else if state.hovered {
+                theme.secondary.hover
+            } else {
+                theme.secondary.background
+            };
+            let fg = if state.selected {
+                theme.background
+            } else {
+                theme.foreground
+            };
+            let stroke = (!state.selected).then_some(theme.border);
+            (bg, fg, stroke)
+        };
+        button.paint_frame(f32::from(SHARP_CONTROL), fill, border);
+        button.paint_content(ui, text, false);
+        focus_ring(ui, button);
+    }
+
+    fn font(
+        &self,
+        _ctx: &egui::Context,
+        _theme: &Tokens,
+        _size: Size,
+        _tint: Option<fastframe_ui::Tint>,
+    ) -> egui::FontId {
+        crate::theme::semibold(13.0)
+    }
+}
+
 /// The styles, shared so a `Button::style` can borrow them for `'static`.
 pub static SOFT: SoftStyle = SoftStyle;
+pub static SHARP_BUTTON: SharpButtonStyle = SharpButtonStyle;

@@ -382,7 +382,7 @@ fn sort_menu(app: &mut App, ui: &mut egui::Ui, shelf: Filter, selected: LibraryS
         )
         .wrap()
         .fill(app.palette.surface)
-        .corner_radius(12)
+        .corner_radius(app.palette.pill_radius(24.0))
         .min_size(vec2(0.0, 28.0)),
     );
     fastframe_ui::Menu::new().show(&response, |ui| {

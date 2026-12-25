@@ -36,6 +36,8 @@ pub fn counts_after(duration_ms: u32) -> std::time::Duration {
 pub struct History {
     plays: Vec<PlayHistory>,
     counts: HashMap<String, usize>,
+    /// Monotonically incremented whenever `plays` mutates, for O(1) cache keys.
+    revision: u64,
     /// Set when the in-memory list differs from the file.
     dirty: bool,
     /// Set by the file writer when a handed-over write failed.
@@ -60,10 +62,15 @@ impl History {
             .unwrap_or_default();
         let mut history = Self {
             plays,
+            revision: 1,
             ..Self::default()
         };
         history.rebuild_counts();
         history
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn plays(&self) -> &[PlayHistory] {
@@ -145,6 +152,7 @@ impl History {
                 }
             }
         }
+        self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
     }
 
@@ -154,6 +162,7 @@ impl History {
         }
         self.plays.clear();
         self.counts.clear();
+        self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
     }
 }
@@ -921,38 +930,40 @@ pub fn played_track(now: &crate::app::NowPlaying) -> Track {
     }
 }
 
-/// Merges local and Spotify history, newest first.
-///
-/// A play Spotify reports within the duplicate window of one made here is
-/// that same play, and is shown once. Plays from one source are never
-/// merged with each other: each is its own listen, however close together
-/// they start. Entries without a timestamp sort to the end.
-pub fn merged(local: &[PlayHistory], remote: &[PlayHistory]) -> Vec<PlayHistory> {
-    let time = |play: &PlayHistory| {
-        play.played_at
-            .as_deref()
-            .and_then(|at| at.parse::<jiff::Timestamp>().ok())
-            .map(|at| at.as_second())
-    };
+fn played_at(play: &PlayHistory) -> Option<jiff::Timestamp> {
+    play.played_at.as_deref()?.parse().ok()
+}
+
+/// A play Spotify reports that was not made here.
+struct Report<'a> {
+    at: Option<jiff::Timestamp>,
+    /// When the report before this one is dated, whichever device made it.
+    previous: Option<jiff::Timestamp>,
+    play: &'a PlayHistory,
+}
+
+/// The plays Spotify reports that match none made here, oldest first.
+fn unmatched_reports<'a>(local: &[PlayHistory], remote: &'a [PlayHistory]) -> Vec<Report<'a>> {
     // The plays made here that no report from Spotify has matched yet.
     let mut unmatched: HashMap<&str, Vec<i64>> = HashMap::new();
-    let mut out: Vec<(Option<i64>, PlayHistory)> = Vec::new();
     for play in local {
-        let at = time(play);
-        if let Some(at) = at {
+        if let Some(at) = played_at(play) {
             unmatched
                 .entry(play.track.uri.as_str())
                 .or_default()
-                .push(at);
+                .push(at.as_second());
         }
-        out.push((at, play.clone()));
     }
     // Each play made here stands for at most one report. Taken oldest
     // first, a report goes to the earliest play made here it can be, so a
     // song played back to back pairs up in order.
-    let mut reports: Vec<_> = remote.iter().map(|play| (time(play), play)).collect();
-    reports.sort_by_key(|&(at, _)| at);
+    let mut reports: Vec<_> = remote.iter().map(|play| (played_at(play), play)).collect();
+    reports.sort_by_key(|&(at, _)| at.map(jiff::Timestamp::as_second));
+    let mut out = Vec::new();
+    let mut before = None;
     for (at, play) in reports {
+        let previous = before;
+        before = at;
         // Spotify dates a play when it ends, Spotifast when it counts, so a
         // report can follow the play made here by up to the song's length.
         let lag = i64::from(play.track.duration_ms / 1000) + SAME_PLAY;
@@ -961,22 +972,65 @@ pub fn merged(local: &[PlayHistory], remote: &[PlayHistory]) -> Vec<PlayHistory>
             && let Some(earliest) = times
                 .iter()
                 .enumerate()
-                .filter(|&(_, &held)| (-SAME_PLAY..=lag).contains(&(at - held)))
+                .filter(|&(_, &held)| (-SAME_PLAY..=lag).contains(&(at.as_second() - held)))
                 .min_by_key(|&(_, &held)| held)
                 .map(|(index, _)| index)
         {
             times.swap_remove(earliest);
             continue;
         }
-        out.push((at, play.clone()));
+        out.push(Report { at, previous, play });
     }
-    out.sort_by(|a, b| match (a.0, b.0) {
-        (Some(a), Some(b)) => b.cmp(&a),
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        (None, None) => std::cmp::Ordering::Equal,
-    });
-    out.into_iter().map(|(_, play)| play).collect()
+    out
+}
+
+/// Orders rows by when they were played, newest first and undated last.
+fn newest_first<T>(rows: &mut [T], at: impl Fn(&T) -> Option<jiff::Timestamp>) {
+    // `None` sorts below every time, so it comes last in reverse.
+    rows.sort_by_key(|row| std::cmp::Reverse(at(row).map(jiff::Timestamp::as_second)));
+}
+
+/// Merges local and Spotify history, newest first.
+///
+/// A play Spotify reports within the duplicate window of one made here is
+/// that same play, and is shown once. Plays from one source are never
+/// merged with each other: each is its own listen, however close together
+/// they start. Entries without a timestamp sort to the end.
+pub fn merged(local: &[PlayHistory], remote: &[PlayHistory]) -> Vec<PlayHistory> {
+    let mut out = local.to_vec();
+    out.extend(
+        unmatched_reports(local, remote)
+            .into_iter()
+            .map(|report| report.play.clone()),
+    );
+    newest_first(&mut out, played_at);
+    out
+}
+
+/// The plays that count for statistics, newest first, undated ones last.
+///
+/// Spotify reports skipped songs too, so this is not [`merged`], which lists
+/// everything. Every play made here counts. A report no play made here
+/// matches counts only when enough time passed since the report before it
+/// for the song to have counted here: both are dated at their end, so the
+/// song cannot have been heard for longer than that. The oldest report and
+/// undated ones have nothing to be measured against, and count.
+pub fn counted(local: &[PlayHistory], remote: &[PlayHistory]) -> Vec<PlayHistory> {
+    let mut out = local.to_vec();
+    out.extend(
+        unmatched_reports(local, remote)
+            .into_iter()
+            .filter(|report| match (report.previous, report.at) {
+                (Some(previous), Some(at)) => {
+                    let threshold = counts_after(report.play.track.duration_ms);
+                    at.duration_since(previous).as_millis() >= threshold.as_millis() as i128
+                }
+                _ => true,
+            })
+            .map(|report| report.play.clone()),
+    );
+    newest_first(&mut out, played_at);
+    out
 }
 
 #[cfg(test)]
@@ -1145,6 +1199,102 @@ mod tests {
         let rows = merged(&local, &[]);
         let uris: Vec<&str> = rows.iter().map(|play| play.track.uri.as_str()).collect();
         assert_eq!(uris, vec!["spotify:track:a", "spotify:track:timeless"]);
+    }
+
+    fn uris(plays: &[PlayHistory]) -> Vec<&str> {
+        plays.iter().map(|play| play.track.uri.as_str()).collect()
+    }
+
+    /// Spotify lists skipped songs. They stay in Recents, but only the ones
+    /// heard long enough count.
+    #[test]
+    fn songs_skipped_elsewhere_do_not_count() {
+        let remote = vec![
+            song("heard", "2026-12-24T10:07:42Z", 200),
+            song("skipped-2", "2026-12-24T10:04:22Z", 180),
+            song("skipped-1", "2026-12-24T10:03:57Z", 240),
+            song("part", "2026-12-24T10:03:50Z", 240),
+            song("oldest", "2026-12-24T10:03:00Z", 210),
+        ];
+        assert_eq!(uris(&counted(&[], &remote)), ["heard", "part", "oldest"]);
+        assert_eq!(merged(&[], &remote).len(), 5, "Recents still lists all");
+    }
+
+    /// The threshold is reached at 30 seconds, not after it.
+    #[test]
+    fn a_report_counts_from_the_threshold_on() {
+        let after = |at: &str| {
+            let remote = [
+                song("next", at, 200),
+                song("oldest", "2026-12-24T10:00:00.500Z", 200),
+            ];
+            counted(&[], &remote).len()
+        };
+        assert_eq!(after("2026-12-24T10:00:30.499Z"), 1);
+        assert_eq!(after("2026-12-24T10:00:30.500Z"), 2);
+    }
+
+    /// A song looped on another device is reported once per round, and
+    /// every round was heard whole.
+    #[test]
+    fn a_loop_missed_here_counts_every_round() {
+        let remote = vec![
+            song("loop", "2026-12-24T10:11:54Z", 238),
+            song("loop", "2026-12-24T10:07:56Z", 238),
+            song("loop", "2026-12-24T10:03:58Z", 238),
+        ];
+        assert_eq!(counted(&[], &remote).len(), 3);
+    }
+
+    /// A play both sources report counts once, and its report still dates
+    /// the start of the one after it.
+    #[test]
+    fn a_play_reported_by_both_counts_once() {
+        let local = vec![song("here", "2026-12-24T10:00:30Z", 200)];
+        let remote = vec![
+            song("phone", "2026-12-24T10:06:20Z", 180),
+            song("skipped", "2026-12-24T10:03:30Z", 180),
+            song("here", "2026-12-24T10:03:20Z", 200),
+        ];
+        assert_eq!(uris(&counted(&local, &remote)), ["phone", "here"]);
+    }
+
+    /// Plays made here counted when they were written down, however close
+    /// together they are.
+    #[test]
+    fn every_play_made_here_counts() {
+        let local = vec![
+            song("b", "2026-12-24T10:00:10Z", 200),
+            song("a", "2026-12-24T10:00:00Z", 200),
+        ];
+        assert_eq!(uris(&counted(&local, &[])), ["b", "a"]);
+    }
+
+    /// Short tracks count after half their length.
+    #[test]
+    fn short_reports_count_after_half_their_length() {
+        let remote = vec![
+            song("half", "2026-12-24T10:00:50Z", 40),
+            song("skipped", "2026-12-24T10:00:30Z", 40),
+            song("oldest", "2026-12-24T10:00:11Z", 40),
+        ];
+        assert_eq!(uris(&counted(&[], &remote)), ["half", "oldest"]);
+    }
+
+    /// Undated plays from either source count and sort to the end.
+    #[test]
+    fn undated_plays_count() {
+        let undated = |uri: &str| {
+            let mut undated = play(uri, "");
+            undated.played_at = None;
+            undated
+        };
+        let local = vec![undated("here"), song("a", "2026-12-24T10:00:00Z", 100)];
+        let remote = vec![undated("there"), song("b", "2026-12-24T09:00:00Z", 100)];
+        assert_eq!(
+            uris(&counted(&local, &remote)),
+            ["a", "b", "here", "there"]
+        );
     }
 
     /// The newest play comes first and the list is capped.

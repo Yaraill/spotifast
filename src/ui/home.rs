@@ -161,7 +161,7 @@ fn glass_strength_control(app: &mut App, ui: &mut egui::Ui) {
     egui::Frame::new()
         .fill(palette.surface.gamma_multiply(0.8))
         .stroke(egui::Stroke::new(1.0, palette.outline))
-        .corner_radius(CornerRadius::same(16))
+        .corner_radius(CornerRadius::same(palette.corner(16)))
         .inner_margin(egui::Margin::symmetric(10, 4))
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
@@ -307,7 +307,7 @@ fn shelf_handle_strip(
     egui::Frame::new()
         .fill(palette.surface.gamma_multiply(0.75))
         .stroke(egui::Stroke::new(1.0, palette.outline.gamma_multiply(0.8)))
-        .corner_radius(CornerRadius::same(8))
+        .corner_radius(CornerRadius::same(palette.corner(8)))
         .inner_margin(egui::Margin::symmetric(8, 3))
         .show(ui, |ui| {
             ui.set_width((strip_w - 16.0).max(160.0));
@@ -998,7 +998,7 @@ fn live_radio_card(
     egui::Frame::new()
         .fill(fill)
         .stroke(egui::Stroke::new(1.0, border))
-        .corner_radius(CornerRadius::same(theme::FLOATING_RADIUS))
+        .corner_radius(CornerRadius::same(palette.corner(theme::FLOATING_RADIUS)))
         .inner_margin(egui::Margin::same(16))
         .show(ui, |ui| {
             ui.set_width((width - 34.0).max(200.0));
@@ -1166,7 +1166,7 @@ fn live_radio_card(
                         if row_resp.hovered() {
                             ui.painter().rect_filled(
                                 row_rect,
-                                CornerRadius::same(8),
+                                CornerRadius::same(palette.corner(8)),
                                 palette.surface_hover.gamma_multiply(0.75),
                             );
                         }
@@ -1281,14 +1281,15 @@ fn paint_meta_pill(ui: &mut egui::Ui, palette: &theme::Palette, label: &str) {
     let h = 20.0;
     let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
     if ui.is_rect_visible(rect) {
+        let radius = CornerRadius::same(palette.corner(10));
         ui.painter().rect_filled(
             rect,
-            CornerRadius::same(10),
+            radius,
             palette.surface_hover.gamma_multiply(0.7),
         );
         ui.painter().rect_stroke(
             rect,
-            CornerRadius::same(10),
+            radius,
             egui::Stroke::new(1.0, palette.outline.gamma_multiply(0.6)),
             egui::StrokeKind::Inside,
         );
@@ -1330,11 +1331,14 @@ fn bento_widget_card(
     egui::Frame::new()
         .fill(palette.surface)
         .stroke(egui::Stroke::new(1.0, palette.outline))
-        .corner_radius(CornerRadius::same(theme::FLOATING_RADIUS))
+        .corner_radius(CornerRadius::same(palette.corner(theme::FLOATING_RADIUS)))
         .inner_margin(egui::Margin::same(14))
         .show(ui, |ui| {
             ui.set_width(inner_w);
             ui.spacing_mut().item_spacing.y = 0.0;
+            // Rows as tall as the header, not as a button, or the card grows
+            // past the radio card beside it.
+            ui.spacing_mut().interact_size.y = 20.0;
             let inner_h = if min_height > 30.0 {
                 (min_height - 30.0).max(150.0)
             } else {
@@ -1357,7 +1361,8 @@ fn bento_widget_card(
                     let dots_resp = ui
                         .horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
-                            for candidate in BentoWidgetMode::ALL {
+                            // The row fills from its right end.
+                            for candidate in BentoWidgetMode::ALL.into_iter().rev() {
                                 let active = candidate == mode;
                                 let (rect, resp) =
                                     ui.allocate_exact_size(vec2(14.0, 14.0), Sense::click());
@@ -1464,7 +1469,7 @@ fn bento_peak_and_friends(app: &mut App, ui: &mut egui::Ui, width: f32) {
 
     let render_top_songs = |app: &mut App, ui: &mut egui::Ui, w: f32| {
         ui.allocate_ui_with_layout(
-            vec2(w, 26.0),
+            vec2(w, 28.0),
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
                 if theme::link(
@@ -1499,7 +1504,7 @@ fn bento_peak_and_friends(app: &mut App, ui: &mut egui::Ui, width: f32) {
                 }
             },
         );
-        ui.add_space(6.0);
+        ui.add_space(4.0);
         let tracks: Vec<_> = app
             .home
             .top_tracks
@@ -1520,13 +1525,13 @@ fn bento_peak_and_friends(app: &mut App, ui: &mut egui::Ui, width: f32) {
             .map_or(Vec::new(), |t| t.iter().map(|tr| tr.uri.clone()).collect());
         let art_px = app.art_px(32.0);
         for (idx, track) in tracks.iter().enumerate() {
-            let plays = app.track_play_count(&track.uri);
+            let plays = app.top_track_play_count(&track.uri);
             let (rect, resp) = ui.allocate_exact_size(vec2(w, 38.5), Sense::click());
             if ui.is_rect_visible(rect) {
                 if resp.hovered() {
                     ui.painter().rect_filled(
                         rect,
-                        CornerRadius::same(8),
+                        CornerRadius::same(palette.corner(8)),
                         palette.surface_hover.gamma_multiply(0.75),
                     );
                 }
@@ -1555,8 +1560,10 @@ fn bento_peak_and_friends(app: &mut App, ui: &mut egui::Ui, width: f32) {
                     Icon::Music,
                     Some(app.backend.art()),
                 );
-                let badge_text = (plays > 0).then(|| format!("{}x", plays));
-                let badge_w = if badge_text.is_some() { 34.0 } else { 4.0 };
+                let badge = play_badge(ui.painter(), plays, palette.secondary);
+                let badge_w = badge
+                    .as_ref()
+                    .map_or(4.0, |badge| (badge.size().x + 10.0).max(34.0));
                 let text_rect = Rect::from_min_max(
                     pos2(thumb.right() + 8.0, rect.top()),
                     pos2(rect.right() - badge_w, rect.bottom()),
@@ -1579,16 +1586,8 @@ fn bento_peak_and_friends(app: &mut App, ui: &mut egui::Ui, width: f32) {
                     theme::regular(11.0),
                     palette.secondary,
                 );
-                if let Some(badge) = &badge_text {
-                    crate::bidi::paint_line(
-                        ui.painter(),
-                        rect.right() - 32.0,
-                        rect.right() - 4.0,
-                        rect.center().y,
-                        badge,
-                        theme::semibold(10.5),
-                        palette.secondary,
-                    );
+                if let Some(badge) = badge {
+                    paint_badge(ui.painter(), rect.right_center() - vec2(4.0, 0.0), badge);
                 }
             }
             if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
@@ -1614,7 +1613,7 @@ fn bento_peak_and_friends(app: &mut App, ui: &mut egui::Ui, width: f32) {
             .collect();
         if !friends.is_empty() {
             ui.allocate_ui_with_layout(
-                vec2(w, 26.0),
+                vec2(w, 28.0),
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
                     if theme::link(
@@ -1629,14 +1628,14 @@ fn bento_peak_and_friends(app: &mut App, ui: &mut egui::Ui, width: f32) {
                     }
                 },
             );
-            ui.add_space(6.0);
+            ui.add_space(4.0);
             for (idx, friend) in friends.iter().enumerate() {
                 let (rect, resp) = ui.allocate_exact_size(vec2(w, 38.5), Sense::click());
                 if ui.is_rect_visible(rect) {
                     if resp.hovered() {
                         ui.painter().rect_filled(
                             rect,
-                            CornerRadius::same(8),
+                            CornerRadius::same(palette.corner(8)),
                             palette.surface_hover.gamma_multiply(0.75),
                         );
                     }
@@ -1723,7 +1722,7 @@ fn bento_peak_and_friends(app: &mut App, ui: &mut egui::Ui, width: f32) {
         }
 
         ui.allocate_ui_with_layout(
-            vec2(w, 26.0),
+            vec2(w, 28.0),
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
                 theme::text(
@@ -1734,7 +1733,7 @@ fn bento_peak_and_friends(app: &mut App, ui: &mut egui::Ui, width: f32) {
                 );
             },
         );
-        ui.add_space(6.0);
+        ui.add_space(4.0);
         let releases: Vec<_> = app
             .home
             .new_releases
@@ -1755,7 +1754,7 @@ fn bento_peak_and_friends(app: &mut App, ui: &mut egui::Ui, width: f32) {
                 if resp.hovered() {
                     ui.painter().rect_filled(
                         rect,
-                        CornerRadius::same(8),
+                        CornerRadius::same(palette.corner(8)),
                         palette.surface_hover.gamma_multiply(0.75),
                     );
                 }
@@ -1831,6 +1830,50 @@ fn bento_peak_and_friends(app: &mut App, ui: &mut egui::Ui, width: f32) {
     }
 }
 
+/// [`crate::bidi::paint_line`], with an ellipsis where the text does not fit
+/// between `left` and `right`.
+pub(super) fn paint_elided(
+    painter: &egui::Painter,
+    left: f32,
+    right: f32,
+    y: f32,
+    text: &str,
+    font: egui::FontId,
+    color: egui::Color32,
+) {
+    let width = (right - left).max(0.0);
+    let galley = if fastframe_ui::bidi::has_rtl(text) {
+        let ellipsis = Some(crate::bidi::ELLIPSIS);
+        crate::bidi::layout(painter, text, font, color, width, 1, ellipsis)
+    } else {
+        let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(width);
+        painter.layout_job(job)
+    };
+    let top = y - galley.size().y / 2.0;
+    let line = Rect::from_min_max(pos2(left, top), pos2(right, top + galley.size().y));
+    painter.galley(crate::bidi::galley_pos(line, &galley), galley, color);
+}
+
+/// How often a top song was played, for the end of its row.
+fn play_badge(
+    painter: &egui::Painter,
+    plays: usize,
+    color: egui::Color32,
+) -> Option<std::sync::Arc<egui::Galley>> {
+    (plays > 0).then(|| painter.layout_no_wrap(format!("{plays}x"), theme::semibold(10.5), color))
+}
+
+/// Paints a [`play_badge`] ending at `right`, centred on its height.
+fn paint_badge(
+    painter: &egui::Painter,
+    right: egui::Pos2,
+    badge: std::sync::Arc<egui::Galley>,
+) {
+    let rect = egui::Align2::RIGHT_CENTER.anchor_size(right, badge.size());
+    painter.galley(rect.min, badge, egui::Color32::PLACEHOLDER);
+}
+
 fn bento_pulse(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     let locale = app.locale;
@@ -1865,8 +1908,8 @@ fn bento_pulse(app: &mut App, ui: &mut egui::Ui) {
             )
         }
         crate::settings::PulseRange::AllTime => (
-            gettext(locale, "All time (this device)"),
-            app.plays.plays().len(),
+            gettext(locale, "All time"),
+            app.counted_plays().len(),
             gettext(locale, "Plays").into_owned(),
             gettext(locale, "Click to show this week."),
         ),
@@ -1904,12 +1947,12 @@ fn bento_pulse(app: &mut App, ui: &mut egui::Ui) {
                 let bg_alpha = if resp.hovered() { 0.85 } else { 0.5 };
                 ui.painter().rect_filled(
                     rect,
-                    CornerRadius::same(10),
+                    CornerRadius::same(palette.corner(10)),
                     palette.surface_hover.gamma_multiply(bg_alpha),
                 );
                 ui.painter().rect_stroke(
                     rect,
-                    CornerRadius::same(10),
+                    CornerRadius::same(palette.corner(10)),
                     egui::Stroke::new(
                         1.0,
                         if resp.hovered() {
@@ -1926,7 +1969,7 @@ fn bento_pulse(app: &mut App, ui: &mut egui::Ui) {
                     pos2(left_x, rect.top()),
                     pos2(right_x.max(left_x + 20.0), rect.top() + 30.0),
                 );
-                crate::bidi::paint_line(
+                paint_elided(
                     &ui.painter().with_clip_rect(label_clip),
                     label_clip.left(),
                     label_clip.right(),
@@ -1968,7 +2011,7 @@ fn bento_pulse(app: &mut App, ui: &mut egui::Ui) {
                         pos2(detail_left, rect.top() + 28.0),
                         pos2(rect.right() - 10.0, rect.bottom()),
                     );
-                    crate::bidi::paint_line(
+                    paint_elided(
                         &ui.painter().with_clip_rect(detail_clip),
                         detail_clip.left(),
                         detail_clip.right(),
@@ -2023,7 +2066,7 @@ fn bento_pulse(app: &mut App, ui: &mut egui::Ui) {
                 if ui.is_rect_visible(rect) {
                     ui.painter().rect_filled(
                         rect,
-                        CornerRadius::same(8),
+                        CornerRadius::same(palette.corner(8)),
                         palette
                             .surface_hover
                             .gamma_multiply(if resp.hovered() { 0.85 } else { 0.35 }),
@@ -2046,7 +2089,7 @@ fn bento_pulse(app: &mut App, ui: &mut egui::Ui) {
                         pos2(rect.right() - 6.0, rect.bottom() - 4.0),
                     );
                     let ranked_name = format!("#{} {}", rank + 1, top_artist.name);
-                    crate::bidi::paint_line(
+                    paint_elided(
                         &ui.painter().with_clip_rect(tr),
                         tr.left(),
                         tr.right(),
@@ -2055,7 +2098,7 @@ fn bento_pulse(app: &mut App, ui: &mut egui::Ui) {
                         theme::bold(12.5),
                         palette.text,
                     );
-                    crate::bidi::paint_line(
+                    paint_elided(
                         &ui.painter().with_clip_rect(tr),
                         tr.left(),
                         tr.right(),
@@ -2097,12 +2140,12 @@ fn bento_pulse(app: &mut App, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = col_gap;
             for (idx, track) in top_tracks.iter().enumerate() {
-                let plays = app.track_play_count(&track.uri);
+                let plays = app.top_track_play_count(&track.uri);
                 let (rect, resp) = ui.allocate_exact_size(vec2(cell_w, 57.0), Sense::click());
                 if ui.is_rect_visible(rect) {
                     ui.painter().rect_filled(
                         rect,
-                        CornerRadius::same(8),
+                        CornerRadius::same(palette.corner(8)),
                         palette
                             .surface_hover
                             .gamma_multiply(if resp.hovered() { 0.85 } else { 0.35 }),
@@ -2120,14 +2163,14 @@ fn bento_pulse(app: &mut App, ui: &mut egui::Ui) {
                         Icon::Music,
                         Some(app.backend.art()),
                     );
-                    let badge = (plays > 0).then(|| format!("{}x", plays));
-                    let badge_w = if badge.is_some() { 26.0 } else { 6.0 };
+                    let badge = play_badge(ui.painter(), plays, palette.accent);
+                    let badge_w = badge.as_ref().map_or(6.0, |badge| badge.size().x + 10.0);
                     let tr = Rect::from_min_max(
                         pos2(thumb.right() + 8.0, rect.top() + 4.0),
                         pos2(rect.right() - badge_w, rect.bottom() - 4.0),
                     );
                     let ranked_song = format!("#{} {}", idx + 1, track.name);
-                    crate::bidi::paint_line(
+                    paint_elided(
                         &ui.painter().with_clip_rect(tr),
                         tr.left(),
                         tr.right(),
@@ -2136,7 +2179,7 @@ fn bento_pulse(app: &mut App, ui: &mut egui::Ui) {
                         theme::medium(12.5),
                         palette.text,
                     );
-                    crate::bidi::paint_line(
+                    paint_elided(
                         &ui.painter().with_clip_rect(tr),
                         tr.left(),
                         tr.right(),
@@ -2145,16 +2188,8 @@ fn bento_pulse(app: &mut App, ui: &mut egui::Ui) {
                         theme::regular(11.0),
                         palette.secondary,
                     );
-                    if let Some(badge) = &badge {
-                        crate::bidi::paint_line(
-                            ui.painter(),
-                            rect.right() - 25.0,
-                            rect.right() - 5.0,
-                            rect.center().y,
-                            badge,
-                            theme::semibold(10.5),
-                            palette.accent,
-                        );
+                    if let Some(badge) = badge {
+                        paint_badge(ui.painter(), rect.right_center() - vec2(5.0, 0.0), badge);
                     }
                 }
                 if resp
@@ -2253,7 +2288,7 @@ fn bento_current_artist(app: &mut App, ui: &mut egui::Ui) {
                     if resp.hovered() {
                         ui.painter().rect_filled(
                             rect,
-                            CornerRadius::same(8),
+                            CornerRadius::same(palette.corner(8)),
                             palette.surface_hover.gamma_multiply(0.75),
                         );
                     }
@@ -2399,7 +2434,8 @@ fn quick_access_grid(
                     } else {
                         palette.surface
                     };
-                    ui.painter().rect_filled(rect, CornerRadius::same(10), fill);
+                    let radius = CornerRadius::same(palette.corner(10));
+                    ui.painter().rect_filled(rect, radius, fill);
                     let stroke_color = if context_here {
                         palette.accent.gamma_multiply(0.85)
                     } else {
@@ -2407,7 +2443,7 @@ fn quick_access_grid(
                     };
                     ui.painter().rect_stroke(
                         rect,
-                        CornerRadius::same(10),
+                        radius,
                         egui::Stroke::new(if context_here { 1.5 } else { 1.0 }, stroke_color),
                         egui::StrokeKind::Inside,
                     );
@@ -3333,6 +3369,88 @@ fn top_filter_view(app: &mut App, ui: &mut egui::Ui) {
     top_tracks(app, ui);
 }
 
+/// The demo app and what it paints, for the tests here and in `stats`.
+#[cfg(all(test, feature = "demo"))]
+pub(super) mod painted {
+    use super::*;
+
+    pub fn demo_app(name: &str) -> (App, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "spotifast-{name}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let mut app = App::new(
+            &crate::backend::Waker::default(),
+            crate::paths::AppDirs {
+                config: root.join("config"),
+                state: root.join("state"),
+                cache: root.join("cache"),
+            },
+            crate::settings::Settings::default(),
+            crate::app::AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+                autostart: false,
+            },
+        );
+        crate::demo::populate(&mut app);
+        (app, root)
+    }
+
+    pub struct Text {
+        pub text: String,
+        pub rect: Rect,
+        pub clip: Rect,
+    }
+
+    /// Draws `width` points of content in the app's own style and returns
+    /// every line of text it painted.
+    pub fn texts(
+        ctx: &egui::Context,
+        width: f32,
+        mut draw: impl FnMut(&mut egui::Ui),
+    ) -> Vec<Text> {
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                egui::Pos2::ZERO,
+                vec2(width + 60.0, 2000.0),
+            )),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            ui.allocate_ui_with_layout(
+                vec2(width, 1800.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| draw(ui),
+            );
+        });
+        out.textures_delta.clear();
+        out.shapes
+            .into_iter()
+            .filter_map(|clipped| match clipped.shape {
+                egui::Shape::Text(text) => Some(Text {
+                    text: text.galley.text().to_owned(),
+                    rect: text.galley.rect.translate(text.pos.to_vec2()),
+                    clip: clipped.clip_rect,
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Fails for text its clip would cut off in the middle of a letter.
+    pub fn assert_whole(texts: &[Text], what: &str) {
+        for Text { text, rect, clip } in texts {
+            assert!(
+                rect.left() >= clip.left() - 0.5 && rect.right() <= clip.right() + 0.5,
+                "{what}: {text:?} is cut, {rect:?} in {clip:?}"
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3656,6 +3774,8 @@ mod tests {
 
         let ctx = egui::Context::default();
         theme::install(&ctx);
+        // The app's own spacing: its taller widgets once grew the card.
+        theme::apply(&ctx, &app.palette);
 
         let mut failures = Vec::new();
         for width in [740.0_f32, 940.0, 1200.0] {
@@ -3702,6 +3822,97 @@ mod tests {
             "bento bottom alignment mismatches:\n{}",
             failures.join("\n")
         );
+        app.backend.shutdown();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Titles, labels and values on the pulse card end in an ellipsis or fit,
+    /// down to the narrowest two-column Home and in the longer languages.
+    #[cfg(feature = "demo")]
+    #[test]
+    fn the_pulse_card_cuts_no_text_short() {
+        let (mut app, root) = painted::demo_app("pulse-text");
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        theme::apply(&ctx, &app.palette);
+        if let Loadable::Loaded(artists) = &mut app.home.top_artists {
+            artists[0].name = "The Extraordinarily Long Named Philharmonic Orchestra".into();
+        }
+        for locale in ["tr", "de-DE", "ru", "en"] {
+            app.locale = crate::i18n::Locale::from_tag(locale).unwrap();
+            for range in [
+                crate::settings::PulseRange::ThisWeek,
+                crate::settings::PulseRange::AllTime,
+            ] {
+                app.settings.home.pulse_range = range;
+                for width in [370.0_f32, 460.0, 700.0] {
+                    let texts = painted::texts(&ctx, width, |ui| bento_pulse(&mut app, ui));
+                    assert!(texts.len() > 10, "the card is drawn");
+                    painted::assert_whole(&texts, &format!("{locale} {range:?} {width}"));
+                }
+            }
+        }
+        app.backend.shutdown();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The count beside a top song is for the period the list ranks, not for
+    /// all time, and three digits fit beside the title.
+    #[cfg(feature = "demo")]
+    #[test]
+    fn top_song_badges_count_the_selected_period() {
+        let (mut app, root) = painted::demo_app("pulse-badges");
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        theme::apply(&ctx, &app.palette);
+        let tracks: Vec<_> = app.home.top_tracks.get().unwrap()[..2].to_vec();
+        let now = jiff::Timestamp::now();
+        let old = now - jiff::SignedDuration::from_hours(24 * 40);
+        let plays = |track: &crate::api::models::Track, count: usize, at: jiff::Timestamp| {
+            std::iter::repeat_n(
+                crate::api::models::PlayHistory {
+                    track: track.clone(),
+                    played_at: Some(at.to_string()),
+                    context: None,
+                },
+                count,
+            )
+        };
+        app.set_counted_plays(
+            plays(&tracks[0], 2, now)
+                .chain(plays(&tracks[1], 120, now))
+                .chain(plays(&tracks[0], 64, old))
+                .collect(),
+        );
+        app.home.top_period = crate::model::TopPeriod::LastWeek;
+        assert_eq!(app.track_play_count(&tracks[0].uri), 66, "ever");
+
+        for pulse in [true, false] {
+            let texts = painted::texts(&ctx, 460.0, |ui| {
+                if pulse {
+                    bento_pulse(&mut app, ui);
+                } else {
+                    bento_peak_and_friends(&mut app, ui, 460.0);
+                }
+            });
+            let badges: Vec<_> = texts
+                .iter()
+                .filter(|text| text.text.strip_suffix('x').is_some_and(|n| n.parse::<u32>().is_ok()))
+                .collect();
+            let counts: Vec<&str> = badges.iter().map(|badge| badge.text.as_str()).collect();
+            assert_eq!(counts, ["2x", "120x"], "pulse card: {pulse}");
+            for badge in badges {
+                for other in texts.iter().filter(|text| text.text != badge.text) {
+                    let shown = other.rect.intersect(other.clip);
+                    assert!(
+                        !shown.is_positive() || !badge.rect.intersects(shown),
+                        "{} covers {}",
+                        badge.text,
+                        other.text
+                    );
+                }
+            }
+        }
         app.backend.shutdown();
         let _ = std::fs::remove_dir_all(root);
     }

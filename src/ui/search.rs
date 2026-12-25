@@ -329,17 +329,33 @@ fn top_result(
         } else {
             palette.surface
         };
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(theme::RADIUS), fill);
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius::same(palette.corner(theme::RADIUS)),
+            fill,
+        );
+        if palette.sharp {
+            ui.painter().rect_stroke(
+                rect,
+                CornerRadius::same(palette.corner(theme::RADIUS)),
+                egui::Stroke::new(1.0, palette.outline),
+                egui::StrokeKind::Inside,
+            );
+        }
         let image_rect =
             Rect::from_min_size(rect.min + vec2(20.0, 20.0), Vec2::splat(TOP_RESULT_ART));
-        widgets::paint_shadow(ui, &palette, image_rect, if round { 48.0 } else { 6.0 });
+        let cover_radius = if round {
+            48.0
+        } else {
+            f32::from(palette.corner(6))
+        };
+        widgets::paint_shadow(ui, &palette, image_rect, cover_radius);
         widgets::paint_cover(
             ui,
             &palette,
             image,
             image_rect,
-            if round { 48.0 } else { 6.0 },
+            cover_radius,
             if round { Icon::User } else { Icon::Music },
             Some(app.backend.art()),
         );

@@ -12,7 +12,7 @@
 //! is the only output on every platform; on Linux it plays through cpal's
 //! default host, PipeWire, then PulseAudio, then ALSA.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering, fence};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -44,7 +44,7 @@ pub const NO_DEVICE: &str =
     "No audio output device was found. Connect or enable one, then press play again.";
 
 /// Opens the output: the saved device, else the default.
-type Opener = fn(Option<&str>, u32, &AudioControl) -> Result<Output, OpenError>;
+type Opener = fn(Option<&str>, u32, &Arc<AudioControl>) -> Result<Output, OpenError>;
 
 /// How much sound `write` queues before it blocks. Measured in time, not in
 /// chunks: librespot's packets hold as little as 4 ms, so a dozen of them
@@ -88,7 +88,15 @@ pub const DEFAULT_BUFFER_MS: u32 = 100;
 /// delay playback controls.
 pub const BUFFER_MS_RANGE: std::ops::RangeInclusive<u32> = 20..=500;
 
-/// Coordinates an explicit track replacement with the audio thread.
+/// Maximum supported crossfade overlap duration in seconds.
+pub const MAX_CROSSFADE_SECS: u8 = 12;
+
+/// Extra queue headroom added while pre-buffering a track's crossfade tail so
+/// the decoder finishes track A and starts track B seamlessly.
+const CROSSFADE_PREBUFFER_SLACK: Duration = Duration::from_millis(300);
+
+/// Coordinates an explicit track replacement and natural crossfade transitions
+/// with the audio thread.
 ///
 /// librespot deliberately leaves a gapless sink running between tracks. That
 /// is right when one track reaches its end, but an explicit skip otherwise
@@ -97,6 +105,10 @@ pub const BUFFER_MS_RANGE: std::ops::RangeInclusive<u32> = 20..=500;
 /// gated until librespot reports that the replacement track is loaded.
 /// A confirmed seek also discards queued audio, without gating packets from
 /// the decoder that has already moved to the requested position.
+/// When crossfade is enabled and librespot has preloaded the next track, the
+/// sink lets the final `crossfade_ms` of the outgoing track pre-buffer so both
+/// tracks mix simultaneously through `rodio::mixer::Mixer` with equal-power
+/// cosine/sine curves.
 pub struct AudioControl {
     target: Mutex<AudioTarget>,
     waiting_for_track: AtomicBool,
@@ -106,6 +118,29 @@ pub struct AudioControl {
     /// its queue) rather than on audio from the network.
     output_busy: AtomicBool,
     buffer_ms: u32,
+    /// Configured crossfade overlap in milliseconds (`0` disables crossfade).
+    crossfade_ms: AtomicU32,
+    /// Set when librespot confirms a next track is preloaded.
+    preloaded_next: AtomicBool,
+    /// Current track's duration in ms (`0` for episodes or unknown lengths).
+    track_duration_ms: AtomicU32,
+    /// Anchor decoder position in ms from the most recent player event.
+    track_position_ms: AtomicU32,
+    /// Stereo frames written at `SAMPLE_RATE` since `track_position_ms` was
+    /// anchored, giving ~20 ms position accuracy instead of waiting on 1 s
+    /// `PositionChanged` ticks.
+    track_written_frames: AtomicU64,
+    /// True once the outgoing track's tail began pre-buffering for crossfade.
+    crossfade_armed: AtomicBool,
+    /// Set on a natural `EndOfTrack` (or `TrackChanged`) after `crossfade_armed`,
+    /// telling the sink to detach the outgoing sink into an overlapping fade-out.
+    crossfade_handoff: AtomicBool,
+    /// True while a detached `fading_sink` is actively overlapping on the mixer.
+    fading_active: AtomicBool,
+    /// Optional visualiser tap shared with `MixerRender` during crossfades.
+    tap: Mutex<Option<Arc<crate::vis::AudioTap>>>,
+    /// Normalisation restore factor (f32 bits) applied when tapping from mixer.
+    tap_gain: AtomicU32,
 }
 
 /// Marks the output busy until dropped.
@@ -121,6 +156,8 @@ impl Drop for OutputBusy<'_> {
 struct AudioTarget {
     sink: Weak<rodio::Sink>,
     envelope: Option<Arc<Envelope>>,
+    fading_sink: Weak<rodio::Sink>,
+    fading_envelope: Option<Arc<Envelope>>,
 }
 
 impl AudioControl {
@@ -132,17 +169,171 @@ impl AudioControl {
             reset_processing: AtomicBool::new(false),
             output_busy: AtomicBool::new(false),
             buffer_ms: buffer_ms.clamp(*BUFFER_MS_RANGE.start(), *BUFFER_MS_RANGE.end()),
+            crossfade_ms: AtomicU32::new(0),
+            preloaded_next: AtomicBool::new(false),
+            track_duration_ms: AtomicU32::new(0),
+            track_position_ms: AtomicU32::new(0),
+            track_written_frames: AtomicU64::new(0),
+            crossfade_armed: AtomicBool::new(false),
+            crossfade_handoff: AtomicBool::new(false),
+            fading_active: AtomicBool::new(false),
+            tap: Mutex::new(None),
+            tap_gain: AtomicU32::new(1.0f32.to_bits()),
         })
     }
 
+    pub(crate) fn set_tap(&self, tap: Arc<crate::vis::AudioTap>) {
+        *self.tap.lock().unwrap_or_else(PoisonError::into_inner) = Some(tap);
+    }
+
+    fn tap(&self) -> Option<Arc<crate::vis::AudioTap>> {
+        self.tap
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(crate) fn set_tap_gain(&self, gain: f32) {
+        self.tap_gain.store(gain.to_bits(), Ordering::Relaxed);
+    }
+
+    fn tap_gain(&self) -> f32 {
+        f32::from_bits(self.tap_gain.load(Ordering::Relaxed))
+    }
+
+    /// True while crossfade pre-buffering or dual-sink overlap is active, so
+    /// visualisers read the live mixed output instead of decode-ahead bursts.
+    pub(crate) fn mixer_tapping(&self) -> bool {
+        self.crossfade_armed.load(Ordering::Acquire)
+            || self.crossfade_handoff.load(Ordering::Acquire)
+            || self.fading_active.load(Ordering::Acquire)
+    }
+
+    fn set_fading_active(&self, active: bool) {
+        self.fading_active.store(active, Ordering::Release);
+    }
+
+    fn anchor_position(&self, position_ms: u32) {
+        self.track_position_ms.store(position_ms, Ordering::SeqCst);
+        self.track_written_frames.store(0, Ordering::SeqCst);
+    }
+
+    fn advance_written_frames(&self, frames: u64) {
+        self.track_written_frames
+            .fetch_add(frames, Ordering::Relaxed);
+    }
+
+    fn effective_position_ms(&self) -> u32 {
+        let anchor = self.track_position_ms.load(Ordering::Relaxed);
+        let written = self.track_written_frames.load(Ordering::Relaxed);
+        let delta_ms = (written.saturating_mul(1_000) / u64::from(SAMPLE_RATE))
+            .min(u64::from(u32::MAX)) as u32;
+        anchor.saturating_add(delta_ms)
+    }
+
+    /// Sets the desired crossfade overlap in seconds (`0` disables crossfade).
+    pub fn set_crossfade_secs(&self, secs: u8) {
+        let ms = u32::from(secs.min(MAX_CROSSFADE_SECS)) * 1_000;
+        self.crossfade_ms.store(ms, Ordering::SeqCst);
+        if ms == 0 {
+            self.crossfade_armed.store(false, Ordering::SeqCst);
+            self.crossfade_handoff.store(false, Ordering::SeqCst);
+        }
+    }
+
+    pub fn crossfade_ms(&self) -> u32 {
+        self.crossfade_ms.load(Ordering::Relaxed)
+    }
+
+    fn reset_crossfade_tracking(&self) {
+        self.preloaded_next.store(false, Ordering::SeqCst);
+        self.crossfade_armed.store(false, Ordering::SeqCst);
+        self.crossfade_handoff.store(false, Ordering::SeqCst);
+        self.track_written_frames.store(0, Ordering::SeqCst);
+    }
+
+    /// Whether the sink should pre-buffer the outgoing track's final
+    /// `crossfade_ms` tail so the preloaded next track can overlap it.
+    fn should_prebuffer_crossfade(&self) -> bool {
+        let fade_ms = self.crossfade_ms.load(Ordering::Relaxed);
+        if fade_ms == 0 || !self.preloaded_next.load(Ordering::Acquire) {
+            return false;
+        }
+        let duration_ms = self.track_duration_ms.load(Ordering::Relaxed);
+        // Never crossfade short tracks/interludes or podcasts (duration == 0).
+        if duration_ms < fade_ms.saturating_mul(2).saturating_add(2_000) {
+            return false;
+        }
+        let position_ms = self.effective_position_ms();
+        let remaining_ms = duration_ms.saturating_sub(position_ms);
+        if remaining_ms <= fade_ms {
+            self.crossfade_armed.store(true, Ordering::SeqCst);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn take_crossfade_handoff(&self) -> bool {
+        self.crossfade_handoff.swap(false, Ordering::SeqCst)
+    }
+
     /// Follows confirmed decoder transitions, including seeks requested by
-    /// another Spotify client. Natural track changes retain gapless audio.
+    /// another Spotify client. Natural track changes retain gapless audio
+    /// (and trigger an overlapping equal-power crossfade when armed).
     pub(crate) fn handle_player_event(&self, event: &PlayerEvent) {
         match event {
-            PlayerEvent::TrackChanged { .. } | PlayerEvent::Playing { .. } => self.track_changed(),
-            PlayerEvent::Seeked { .. } => {
+            PlayerEvent::Preloading { .. } => {
+                self.preloaded_next.store(true, Ordering::SeqCst);
+            }
+            PlayerEvent::EndOfTrack { .. } => {
+                // Arm handoff right at EndOfTrack, before Spirc loads track B,
+                // so the very first decoded packet of track B switches sinks
+                // without racing an async TrackChanged event.
+                let natural = !self.waiting_for_track.load(Ordering::SeqCst)
+                    && !self.reset_output.load(Ordering::SeqCst);
+                let armed = self.crossfade_armed.swap(false, Ordering::SeqCst);
+                if natural && armed && self.crossfade_ms() > 0 {
+                    self.crossfade_handoff.store(true, Ordering::SeqCst);
+                }
+            }
+            PlayerEvent::TrackChanged { audio_item } => {
+                let natural = !self.waiting_for_track.load(Ordering::SeqCst)
+                    && !self.reset_output.load(Ordering::SeqCst);
+                let armed = self.crossfade_armed.swap(false, Ordering::SeqCst);
+                let is_episode = matches!(
+                    audio_item.unique_fields,
+                    librespot_metadata::audio::UniqueFields::Episode { .. }
+                );
+                if is_episode || !natural || self.crossfade_ms() == 0 {
+                    self.crossfade_handoff.store(false, Ordering::SeqCst);
+                } else if armed {
+                    self.crossfade_handoff.store(true, Ordering::SeqCst);
+                }
+                self.preloaded_next.store(false, Ordering::SeqCst);
+                self.anchor_position(0);
+                self.track_duration_ms.store(
+                    if is_episode { 0 } else { audio_item.duration_ms },
+                    Ordering::SeqCst,
+                );
+                self.track_changed();
+            }
+            PlayerEvent::Playing { position_ms, .. } => {
+                self.anchor_position(*position_ms);
+                self.track_changed();
+            }
+            PlayerEvent::PositionChanged { position_ms, .. }
+            | PlayerEvent::PositionCorrection { position_ms, .. } => {
+                self.anchor_position(*position_ms);
+            }
+            PlayerEvent::Seeked { position_ms, .. } => {
+                self.anchor_position(*position_ms);
+                self.reset_crossfade_tracking();
                 let target = self.target.lock().unwrap_or_else(PoisonError::into_inner);
                 if let Some(sink) = target.sink.upgrade() {
+                    sink.stop();
+                }
+                if let Some(sink) = target.fading_sink.upgrade() {
                     sink.stop();
                 }
                 self.reset_output.store(true, Ordering::SeqCst);
@@ -154,7 +345,10 @@ impl AudioControl {
             }
             PlayerEvent::Stopped { .. }
             | PlayerEvent::Unavailable { .. }
-            | PlayerEvent::AudioKeyUnavailable { .. } => self.stopped(),
+            | PlayerEvent::AudioKeyUnavailable { .. } => {
+                self.reset_crossfade_tracking();
+                self.stopped();
+            }
             _ => {}
         }
     }
@@ -162,24 +356,45 @@ impl AudioControl {
     /// Fades and discards the current output before a user-requested track
     /// change. Repeated skips share the same handoff.
     pub fn interrupt(&self) {
+        self.reset_crossfade_tracking();
         if self.waiting_for_track.swap(true, Ordering::SeqCst) {
             return;
         }
-        let (sink, envelope) = {
+        let (sink, envelope, fading_sink, fading_envelope) = {
             let target = self.target.lock().unwrap_or_else(PoisonError::into_inner);
-            (target.sink.upgrade(), target.envelope.clone())
+            (
+                target.sink.upgrade(),
+                target.envelope.clone(),
+                target.fading_sink.upgrade(),
+                target.fading_envelope.clone(),
+            )
         };
-        if let (Some(sink), Some(envelope)) = (&sink, &envelope) {
+        if let Some(envelope) = &envelope {
             envelope.fade_out();
+        }
+        if let Some(envelope) = &fading_envelope {
+            envelope.fade_out();
+        }
+        if (sink.is_some() && envelope.is_some())
+            || (fading_sink.is_some() && fading_envelope.is_some())
+        {
             let wait =
                 Duration::from_millis(u64::from(self.buffer_ms)).saturating_add(INTERRUPT_FADE * 2);
             let deadline = Instant::now() + wait;
-            while !envelope.silent() && Instant::now() < deadline {
+            while (envelope.as_ref().is_some_and(|e| !e.silent())
+                || fading_envelope.as_ref().is_some_and(|e| !e.silent()))
+                && Instant::now() < deadline
+            {
                 thread::sleep(Duration::from_millis(1));
             }
             // Unlike `clear`, this does not wait for every queued source.
             // The replacement gets a fresh rodio sink on its first write.
-            sink.stop();
+            if let Some(sink) = &sink {
+                sink.stop();
+            }
+            if let Some(sink) = &fading_sink {
+                sink.stop();
+            }
         }
         self.reset_output.store(true, Ordering::SeqCst);
         self.reset_processing.store(true, Ordering::SeqCst);
@@ -225,6 +440,12 @@ impl AudioControl {
         let mut target = self.target.lock().unwrap_or_else(PoisonError::into_inner);
         target.sink = Arc::downgrade(sink);
         target.envelope = Some(envelope);
+    }
+
+    fn register_fading(&self, sink: Option<&Arc<rodio::Sink>>, envelope: Option<Arc<Envelope>>) {
+        let mut target = self.target.lock().unwrap_or_else(PoisonError::into_inner);
+        target.fading_sink = sink.map(Arc::downgrade).unwrap_or_default();
+        target.fading_envelope = envelope;
     }
 }
 
@@ -359,6 +580,10 @@ impl Envelope {
         self.level.load(Ordering::Relaxed) == 0
     }
 
+    fn current_level(&self) -> u32 {
+        self.level.load(Ordering::Relaxed)
+    }
+
     /// Returns this frame's gain, then moves one frame toward the target.
     fn next_gain(&self) -> f32 {
         let level = self.level.load(Ordering::Relaxed);
@@ -383,14 +608,94 @@ fn fade_frames(sample_rate: u32, length: Duration) -> u32 {
     (u64::from(sample_rate) * length.as_millis() as u64 / 1_000).max(1) as u32
 }
 
-/// Applies the shared interruption envelope on rodio's output thread, so it
-/// can smooth audio that was already queued when the user changes track.
+const XFADE_OPEN: u8 = 0;
+const XFADE_IN: u8 = 1;
+const XFADE_OUT: u8 = 2;
+
+/// Lock-free, sample-accurate equal-power crossfade envelope (`cos` fade-out
+/// paired with `sin` fade-in, so `cos² + sin² == 1` across the overlap).
+struct CrossfadeEnvelope {
+    mode: AtomicU8,
+    progress: AtomicU64,
+    total: AtomicU64,
+}
+
+impl CrossfadeEnvelope {
+    fn open() -> Arc<Self> {
+        Arc::new(Self {
+            mode: AtomicU8::new(XFADE_OPEN),
+            progress: AtomicU64::new(0),
+            total: AtomicU64::new(1),
+        })
+    }
+
+    fn fade_in(frames: u64) -> Arc<Self> {
+        Arc::new(Self {
+            mode: AtomicU8::new(XFADE_IN),
+            progress: AtomicU64::new(0),
+            total: AtomicU64::new(frames.max(1)),
+        })
+    }
+
+    fn start_fade_out(&self, frames: u64) {
+        self.total.store(frames.max(1), Ordering::Relaxed);
+        self.progress.store(0, Ordering::Relaxed);
+        self.mode.store(XFADE_OUT, Ordering::Release);
+    }
+
+    fn next_gain(&self) -> f32 {
+        match self.mode.load(Ordering::Acquire) {
+            XFADE_OPEN => 1.0,
+            XFADE_IN => {
+                let total = self.total.load(Ordering::Relaxed).max(1);
+                let step = self.progress.fetch_add(1, Ordering::Relaxed);
+                if step >= total {
+                    self.mode.store(XFADE_OPEN, Ordering::Release);
+                    1.0
+                } else {
+                    let t = step as f32 / total as f32;
+                    (t * std::f32::consts::FRAC_PI_2).sin()
+                }
+            }
+            XFADE_OUT => {
+                let total = self.total.load(Ordering::Relaxed).max(1);
+                let step = self.progress.fetch_add(1, Ordering::Relaxed);
+                if step >= total {
+                    0.0
+                } else {
+                    let t = step as f32 / total as f32;
+                    (t * std::f32::consts::FRAC_PI_2).cos()
+                }
+            }
+            _ => 1.0,
+        }
+    }
+}
+
+/// Softly bounds summed peaks only when two loud overlapping tracks exceed
+/// `0.98`, leaving normal playback below `0.98` bit-for-bit untouched.
+fn soft_clip(sample: f32) -> f32 {
+    const KNEE: f32 = 0.98;
+    const HEADROOM: f32 = 1.0 - KNEE;
+    let abs = sample.abs();
+    if abs <= KNEE {
+        sample
+    } else {
+        sample.signum() * (KNEE + HEADROOM * ((abs - KNEE) / HEADROOM).tanh())
+    }
+}
+
+/// Applies the shared interruption, transport, and crossfade envelopes on
+/// rodio's output thread, so it can smooth audio that was already queued when
+/// the user changes track or two tracks overlap.
 struct TransitionSource {
     inner: rodio::buffer::SamplesBuffer,
     /// Smooths a track the listener replaced part way through.
     interrupt: Arc<Envelope>,
     /// Carries Play and Pause.
     transport: Arc<Envelope>,
+    /// Carries equal-power dual-track crossfades.
+    crossfade: Arc<CrossfadeEnvelope>,
     /// The count this chunk's frames belong to.
     queued: Arc<Queued>,
     /// Frames of this chunk not yet handed on.
@@ -407,6 +712,7 @@ impl TransitionSource {
         inner: rodio::buffer::SamplesBuffer,
         interrupt: Arc<Envelope>,
         transport: Arc<Envelope>,
+        crossfade: Arc<CrossfadeEnvelope>,
         queued: Arc<Queued>,
         frames: u32,
     ) -> Self {
@@ -414,6 +720,7 @@ impl TransitionSource {
             inner,
             interrupt,
             transport,
+            crossfade,
             queued,
             remaining: frames,
             channel: 0,
@@ -444,9 +751,10 @@ impl Iterator for TransitionSource {
     fn next(&mut self) -> Option<Self::Item> {
         let sample = self.inner.next()?;
         if self.channel == 0 {
-            // Both step every frame. They are independent ramps that happen
-            // to share a signal, so a skip during a pause rides them at once.
-            self.gain = self.interrupt.next_gain() * self.transport.next_gain();
+            // Every ramp steps once per stereo frame.
+            self.gain = self.interrupt.next_gain()
+                * self.transport.next_gain()
+                * self.crossfade.next_gain();
             self.remaining = self.remaining.saturating_sub(1);
             self.queued.consumed.fetch_add(1, Ordering::Relaxed);
         }
@@ -497,15 +805,25 @@ pub struct RodioSink {
 struct Output {
     device: fastframe_audio::Output<MixerRender>,
     volume: Arc<AtomicU32>,
+    /// Engages soft-clipping on the output callback only while two crossfading
+    /// tracks overlap, keeping single-track playback bit-transparent.
+    soft_limit: Arc<AtomicBool>,
     /// Where a mixer made for a new stream format waits for this thread.
     made: MixerSlot,
     mixer: rodio::mixer::Mixer,
     sink: Arc<rodio::Sink>,
+    /// Outgoing track sink still fading out on `mixer` during a crossfade.
+    fading_sink: Option<Arc<rodio::Sink>>,
+    /// Dedicated Play/Pause ramp for `fading_sink` so two overlapping sinks
+    /// never double-step one shared transport envelope.
+    fading_transport: Option<Arc<Envelope>>,
     /// The rate the mixer runs at, and the converter to it when that is
     /// not Spotify's.
     sample_rate: u32,
     resampler: Option<Resampler>,
     envelope: Arc<Envelope>,
+    /// Equal-power crossfade envelope for the active `sink`.
+    crossfade: Arc<CrossfadeEnvelope>,
     /// The Play and Pause ramp, kept across track changes so a skip during a
     /// fade does not snap the level back.
     transport: Arc<Envelope>,
@@ -579,11 +897,17 @@ impl Output {
         let sink = Arc::new(rodio::Sink::connect_new(&mixer));
         let envelope = Envelope::open(sample_rate, INTERRUPT_FADE);
         control.register(&sink, Arc::clone(&envelope));
+        control.register_fading(None, None);
         self.resampler = converter_to(sample_rate);
         self.mixer = mixer;
         self.sink = sink;
+        self.fading_sink = None;
+        self.fading_transport = None;
+        self.soft_limit.store(false, Ordering::Relaxed);
+        control.set_fading_active(false);
         self.sample_rate = sample_rate;
         self.envelope = envelope;
+        self.crossfade = CrossfadeEnvelope::open();
         // The first sound has silence to come up from instead of a hard edge.
         self.transport = Envelope::closed(sample_rate, TRANSPORT_FADE);
         self.queued = Queued::new();
@@ -692,6 +1016,9 @@ impl VolumeRamp {
 /// channel count gets a new mixer, which waits in `made` for the sink.
 struct MixerRender {
     volume: Arc<AtomicU32>,
+    soft_limit: Arc<AtomicBool>,
+    tap: Option<Arc<crate::vis::AudioTap>>,
+    control: Option<Arc<AudioControl>>,
     ramp: VolumeRamp,
     source: Option<rodio::mixer::MixerSource>,
     format: (u32, u16),
@@ -716,11 +1043,55 @@ impl Render for MixerRender {
         match &mut self.source {
             Some(source) => {
                 let target = f32::from_bits(self.volume.load(Ordering::Relaxed));
-                for frame in out.chunks_mut(usize::from(self.format.1).max(1)) {
+                let limit = self.soft_limit.load(Ordering::Relaxed);
+                let tap_active = self.tap.is_some()
+                    && self
+                        .control
+                        .as_ref()
+                        .is_some_and(|control| control.mixer_tapping());
+                let tap_gain = if tap_active {
+                    self.control
+                        .as_ref()
+                        .map_or(1.0, |control| control.tap_gain())
+                } else {
+                    1.0
+                };
+                let channels = usize::from(self.format.1).max(1);
+                let mut tap_buf = [0.0f32; 512];
+                let mut tap_len = 0usize;
+                for frame in out.chunks_mut(channels) {
                     let gain = self.ramp.next_gain(target, self.format.0);
-                    for sample in frame {
-                        *sample = source.next().unwrap_or(0.0) * gain;
+                    let mut left = 0.0f32;
+                    let mut right = 0.0f32;
+                    for (ch, sample) in frame.iter_mut().enumerate() {
+                        let raw = source.next().unwrap_or(0.0);
+                        let bounded = if limit { soft_clip(raw) } else { raw };
+                        if tap_active {
+                            if ch == 0 {
+                                left = bounded;
+                                if channels == 1 {
+                                    right = bounded;
+                                }
+                            } else if ch == 1 {
+                                right = bounded;
+                            }
+                        }
+                        *sample = bounded * gain;
                     }
+                    if tap_active {
+                        tap_buf[tap_len] = left;
+                        tap_buf[tap_len + 1] = right;
+                        tap_len += 2;
+                        if tap_len == tap_buf.len() {
+                            if let Some(tap) = &self.tap {
+                                tap.try_push_f32(&tap_buf[..tap_len], tap_gain);
+                            }
+                            tap_len = 0;
+                        }
+                    }
+                }
+                if tap_active && tap_len > 0 && let Some(tap) = &self.tap {
+                    tap.try_push_f32(&tap_buf[..tap_len], tap_gain);
                 }
             }
             None => out.fill(0.0),
@@ -824,6 +1195,20 @@ impl Sink for RodioSink {
         if let Some(output) = &mut self.output {
             output.transport.fade_in();
             output.sink.play();
+            if let Some(fading) = &output.fading_sink {
+                if fading.empty() {
+                    output.fading_sink = None;
+                    output.fading_transport = None;
+                    output.soft_limit.store(false, Ordering::Relaxed);
+                    self.control.set_fading_active(false);
+                    self.control.register_fading(None, None);
+                } else {
+                    if let Some(fading_transport) = &output.fading_transport {
+                        fading_transport.fade_in();
+                    }
+                    fading.play();
+                }
+            }
         }
         Ok(())
     }
@@ -836,15 +1221,43 @@ impl Sink for RodioSink {
             // 50 ms; just after a seek or a track change it is whatever has
             // been decoded since.
             output.transport.fade_out_over(output.queued.frames());
+            if let Some(fading_transport) = &output.fading_transport {
+                fading_transport.fade_out();
+            }
+            let has_long_tail = output
+                .fading_sink
+                .as_ref()
+                .is_some_and(|sink| !sink.empty())
+                || queue_is_full(output.queued.frames(), output.sample_rate);
             let deadline = Instant::now() + DRAIN_TIMEOUT;
-            while !output.sink.empty() && !output.failed() && Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(10));
+            if has_long_tail {
+                while (drain_still_active(&output.sink, &output.transport)
+                    || output
+                        .fading_sink
+                        .as_ref()
+                        .zip(output.fading_transport.as_ref())
+                        .is_some_and(|(sink, env)| drain_still_active(sink, env)))
+                    && !output.failed()
+                    && Instant::now() < deadline
+                {
+                    thread::sleep(Duration::from_millis(5));
+                }
+            } else {
+                while !output.sink.empty() && !output.failed() && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+            if let Some(fading) = &output.fading_sink {
+                fading.pause();
             }
             output.sink.pause();
             // With the queue played out, the device can stop asking for
             // sound until Play: a paused app costs no audio work (#636).
             output.device.pause();
             output.transport.close();
+            if let Some(fading_transport) = &output.fading_transport {
+                fading_transport.close();
+            }
             output.fed = false;
             output.last_write = None;
         }
@@ -864,23 +1277,74 @@ impl Sink for RodioSink {
             thread::sleep(Duration::from_secs_f64(frames as f64 / SAMPLE_RATE as f64));
             return Ok(());
         }
+        let input_frames = (samples.len() / NUM_CHANNELS as usize) as u64;
         let samples = converter.f64_to_f32(samples);
         // Sound arriving without a Play first still has a device to go to.
         self.ensure_open()?;
         if self.control.take_reset()
             && let Some(output) = &mut self.output
         {
+            if let Some(fading) = output.fading_sink.take() {
+                fading.stop();
+            }
+            output.fading_transport = None;
+            output.soft_limit.store(false, Ordering::Relaxed);
+            self.control.set_fading_active(false);
             let sink = Arc::new(rodio::Sink::connect_new(&output.mixer));
             let envelope = Envelope::rising(output.sample_rate, INTERRUPT_FADE);
             self.control.register(&sink, Arc::clone(&envelope));
+            self.control.register_fading(None, None);
             output.sink = sink;
             output.envelope = envelope;
+            output.crossfade = CrossfadeEnvelope::open();
             output.queued = Queued::new();
             output.resampler =
                 Resampler::new(SAMPLE_RATE, output.sample_rate, NUM_CHANNELS as usize);
             output.fed = false;
             output.last_write = None;
             self.applied_volume = -1.0;
+        } else if self.control.take_crossfade_handoff()
+            && let Some(output) = &mut self.output
+        {
+            let tail_frames = output.queued.frames();
+            let target_frames = u64::from(output.sample_rate)
+                * u64::from(self.control.crossfade_ms())
+                / 1_000;
+            let overlap_frames = tail_frames.min(target_frames);
+            let min_overlap = u64::from(fade_frames(output.sample_rate, INTERRUPT_FADE));
+            if overlap_frames >= min_overlap {
+                if let Some(prev) = output.fading_sink.take() {
+                    prev.stop();
+                }
+                output.crossfade.start_fade_out(overlap_frames);
+                let old_sink = std::mem::replace(
+                    &mut output.sink,
+                    Arc::new(rodio::Sink::connect_new(&output.mixer)),
+                );
+                let old_envelope = std::mem::replace(
+                    &mut output.envelope,
+                    Envelope::open(output.sample_rate, INTERRUPT_FADE),
+                );
+                let transport_level = output.transport.current_level();
+                let old_transport = std::mem::replace(
+                    &mut output.transport,
+                    Envelope::at(output.sample_rate, TRANSPORT_FADE, transport_level),
+                );
+                self.control
+                    .register(&output.sink, Arc::clone(&output.envelope));
+                self.control
+                    .register_fading(Some(&old_sink), Some(old_envelope));
+                output.fading_sink = Some(old_sink);
+                output.fading_transport = Some(old_transport);
+                output.soft_limit.store(true, Ordering::Relaxed);
+                self.control.set_fading_active(true);
+                output.crossfade = CrossfadeEnvelope::fade_in(overlap_frames);
+                output.queued = Queued::new();
+                output.resampler =
+                    Resampler::new(SAMPLE_RATE, output.sample_rate, NUM_CHANNELS as usize);
+                output.fed = false;
+                output.last_write = None;
+            }
         }
         self.apply_volume();
         let Some(output) = &mut self.output else {
@@ -888,6 +1352,18 @@ impl Sink for RodioSink {
                 "the audio output is not open".into(),
             ));
         };
+        if output
+            .fading_sink
+            .as_ref()
+            .is_some_and(|fading| fading.empty())
+        {
+            output.fading_sink = None;
+            output.fading_transport = None;
+            output.soft_limit.store(false, Ordering::Relaxed);
+            self.control.set_fading_active(false);
+            self.control.register_fading(None, None);
+        }
+        self.control.advance_written_frames(input_frames);
         let samples = match &mut output.resampler {
             Some(resampler) => resampler.process(&samples),
             None => samples,
@@ -915,18 +1391,25 @@ impl Sink for RodioSink {
             source,
             Arc::clone(&output.envelope),
             Arc::clone(&output.transport),
+            Arc::clone(&output.crossfade),
             Arc::clone(&output.queued),
             frames,
         ));
         output.fed = true;
         output.last_write = Some(now);
         // Let rodio drain a little; without this the whole track would be
-        // decoded into memory at once. A full queue sleeps until rodio has
-        // played `REFILL` of it, then is topped up in one go.
+        // decoded into memory at once. While pre-buffering a track's crossfade
+        // tail (only after librespot confirmed a preloaded next track), expand
+        // the headroom to cover the overlap duration so both tracks mix live.
+        let queue_limit_ms = if self.control.should_prebuffer_crossfade() {
+            u64::from(self.control.crossfade_ms()) + CROSSFADE_PREBUFFER_SLACK.as_millis() as u64
+        } else {
+            QUEUE_AHEAD.as_millis() as u64
+        };
         let refill = u64::from(output.sample_rate) * REFILL.as_millis() as u64 / 1_000;
         let control = Arc::clone(&self.control);
         let _busy = control.busy();
-        while queue_is_full(output.queued.frames(), output.sample_rate) {
+        while queue_exceeds_ms(output.queued.frames(), output.sample_rate, queue_limit_ms) {
             // Headphones that connect, a new default output, a device that
             // went away or a stream that stopped asking for sound: the
             // output moves to the one to use now and the music carries on.
@@ -943,7 +1426,7 @@ impl Sink for RodioSink {
                     return Err(SinkError::OnWrite(message));
                 }
             }
-            if !queue_is_full(output.queued.frames(), output.sample_rate) {
+            if !queue_exceeds_ms(output.queued.frames(), output.sample_rate, queue_limit_ms) {
                 break;
             }
             output.queued.wait_for_room(refill);
@@ -953,10 +1436,22 @@ impl Sink for RodioSink {
     }
 }
 
+/// Whether `write` has queued more than `limit_ms` of sound at `sample_rate`.
+fn queue_exceeds_ms(queued_frames: u64, sample_rate: u32, limit_ms: u64) -> bool {
+    queued_frames > u64::from(sample_rate) * limit_ms / 1_000
+}
+
 /// Whether `write` has queued `QUEUE_AHEAD` of sound at `sample_rate` and
 /// waits for rodio to play some before taking the next packet.
 fn queue_is_full(queued_frames: u64, sample_rate: u32) -> bool {
-    queued_frames > u64::from(sample_rate) * QUEUE_AHEAD.as_millis() as u64 / 1_000
+    queue_exceeds_ms(queued_frames, sample_rate, QUEUE_AHEAD.as_millis() as u64)
+}
+
+/// Whether a sink still has queued audio waiting for its fade-out ramp to
+/// reach silence. An empty sink stops pulling samples, so its envelope can
+/// never advance to `silent()` on its own.
+fn drain_still_active(sink: &rodio::Sink, transport: &Envelope) -> bool {
+    !sink.empty() && !transport.silent()
 }
 
 /// What a saved `audio_device` opens, among the outputs listed now.
@@ -1088,12 +1583,16 @@ fn output_options(device: fastframe_audio::Device, buffer_ms: u32) -> OutputOpti
 fn open_output(
     preferred: Option<&str>,
     buffer_ms: u32,
-    control: &AudioControl,
+    control: &Arc<AudioControl>,
 ) -> Result<Output, OpenError> {
     let made = MixerSlot::default();
     let volume = Arc::new(AtomicU32::new(0.0f32.to_bits()));
+    let soft_limit = Arc::new(AtomicBool::new(false));
     let render = MixerRender {
         volume: Arc::clone(&volume),
+        soft_limit: Arc::clone(&soft_limit),
+        tap: control.tap(),
+        control: Some(Arc::clone(control)),
         ramp: VolumeRamp::default(),
         source: None,
         format: (0, 0),
@@ -1121,12 +1620,16 @@ fn open_output(
     let mut output = Output {
         device,
         volume,
+        soft_limit,
         made,
         sink: Arc::new(rodio::Sink::connect_new(&mixer)),
+        fading_sink: None,
+        fading_transport: None,
         mixer: mixer.clone(),
         sample_rate,
         resampler: None,
         envelope: Envelope::open(sample_rate, INTERRUPT_FADE),
+        crossfade: CrossfadeEnvelope::open(),
         transport: Envelope::closed(sample_rate, TRANSPORT_FADE),
         queued: Queued::new(),
         fed: false,
@@ -1200,6 +1703,9 @@ mod tests {
         let made = MixerSlot::default();
         let mut render = MixerRender {
             volume: Arc::clone(&volume),
+            soft_limit: Arc::new(AtomicBool::new(false)),
+            tap: None,
+            control: None,
             ramp: VolumeRamp::default(),
             source: None,
             format: (0, 0),
@@ -1368,6 +1874,9 @@ mod tests {
         let made = MixerSlot::default();
         let mut render = MixerRender {
             volume: Arc::new(AtomicU32::new(1.0f32.to_bits())),
+            soft_limit: Arc::new(AtomicBool::new(false)),
+            tap: None,
+            control: None,
             ramp: VolumeRamp::default(),
             source: None,
             format: (0, 0),
@@ -1454,7 +1963,7 @@ mod tests {
         assert!(sink.stop().is_ok());
     }
 
-    fn no_device(_: Option<&str>, _: u32, _: &AudioControl) -> Result<Output, OpenError> {
+    fn no_device(_: Option<&str>, _: u32, _: &Arc<AudioControl>) -> Result<Output, OpenError> {
         Err(OpenError::NoDevice)
     }
 
@@ -1526,6 +2035,7 @@ mod tests {
             ),
             Arc::clone(interrupt),
             Arc::clone(transport),
+            CrossfadeEnvelope::open(),
             Arc::clone(queued),
             frames,
         )
@@ -1897,5 +2407,167 @@ mod tests {
             track_id,
         });
         assert!(!control.waiting_for_track());
+    }
+
+    #[test]
+    fn equal_power_crossfade_envelopes_preserve_constant_power_and_overlap_cleanly() {
+        let frames = 100u64;
+        let out_env = CrossfadeEnvelope::open();
+        out_env.start_fade_out(frames);
+        let in_env = CrossfadeEnvelope::fade_in(frames);
+        for step in 0..frames {
+            let g_out = out_env.next_gain();
+            let g_in = in_env.next_gain();
+            let power = g_out * g_out + g_in * g_in;
+            assert!(
+                (power - 1.0).abs() < 1e-4,
+                "equal-power invariant failed at {step}: {g_out}² + {g_in}² = {power}"
+            );
+        }
+        assert_eq!(out_env.next_gain(), 0.0);
+        assert_eq!(in_env.next_gain(), 1.0);
+        assert_eq!(in_env.next_gain(), 1.0);
+    }
+
+    #[test]
+    fn soft_clip_keeps_normal_audio_linear_and_bounds_hot_overlaps() {
+        for sample in [-0.98f32, -0.5, 0.0, 0.5, 0.98] {
+            assert_eq!(soft_clip(sample), sample);
+        }
+        for hot in [1.1f32, 1.4, 2.0, -1.5, -3.0] {
+            let clipped = soft_clip(hot);
+            assert!(clipped.abs() <= 1.0, "clipped={clipped} for hot={hot}");
+            assert_eq!(clipped.signum(), hot.signum());
+            assert!(clipped.abs() > 0.98);
+        }
+    }
+
+    #[test]
+    fn crossfade_only_arms_for_preloaded_long_tracks_and_clears_on_interrupt_or_seek() {
+        let control = AudioControl::new(DEFAULT_BUFFER_MS);
+        control.set_crossfade_secs(5);
+        assert_eq!(control.crossfade_ms(), 5_000);
+        let track_a = librespot_core::SpotifyUri::from_uri("spotify:track:14XWXWv5FoCbFzLksawpEe")
+            .unwrap();
+        let track_b = librespot_core::SpotifyUri::from_uri("spotify:track:2L9M3x9RTHoJ313ajYr0dg")
+            .unwrap();
+        control.track_duration_ms.store(180_000, Ordering::SeqCst);
+        control.track_position_ms.store(176_000, Ordering::SeqCst);
+        // Without Preloading, never pre-buffer (last song in playlist/queue).
+        assert!(!control.should_prebuffer_crossfade());
+
+        control.handle_player_event(&PlayerEvent::Preloading {
+            track_id: track_b.clone(),
+        });
+        assert!(control.should_prebuffer_crossfade());
+        assert!(control.crossfade_armed.load(Ordering::SeqCst));
+
+        // Seek cancels arming cleanly.
+        control.handle_player_event(&PlayerEvent::Seeked {
+            play_request_id: 1,
+            track_id: track_a.clone(),
+            position_ms: 90_000,
+        });
+        assert!(!control.crossfade_armed.load(Ordering::SeqCst));
+        assert!(!control.preloaded_next.load(Ordering::SeqCst));
+        assert!(!control.should_prebuffer_crossfade());
+
+        // Short tracks (< 2 * crossfade + 2s) never arm crossfade.
+        control.track_duration_ms.store(8_000, Ordering::SeqCst);
+        control.track_position_ms.store(5_000, Ordering::SeqCst);
+        control.handle_player_event(&PlayerEvent::Preloading { track_id: track_b });
+        assert!(!control.should_prebuffer_crossfade());
+
+        // Setting crossfade to 0 disables immediately.
+        control.set_crossfade_secs(0);
+        assert_eq!(control.crossfade_ms(), 0);
+        assert!(!control.should_prebuffer_crossfade());
+    }
+
+    #[test]
+    fn crossfade_arms_sample_accurately_and_hands_off_on_end_of_track() {
+        let control = AudioControl::new(DEFAULT_BUFFER_MS);
+        control.set_crossfade_secs(1);
+        let track_a = librespot_core::SpotifyUri::from_uri("spotify:track:14XWXWv5FoCbFzLksawpEe")
+            .unwrap();
+        let track_b = librespot_core::SpotifyUri::from_uri("spotify:track:2L9M3x9RTHoJ313ajYr0dg")
+            .unwrap();
+        control.track_duration_ms.store(180_000, Ordering::SeqCst);
+        control.anchor_position(178_500);
+        control.handle_player_event(&PlayerEvent::Preloading {
+            track_id: track_b.clone(),
+        });
+        // 1500ms left > 1000ms crossfade: not armed yet.
+        assert!(!control.should_prebuffer_crossfade());
+
+        // Advancing 600ms via written audio frames arms without waiting for a 1s event.
+        control.advance_written_frames(u64::from(SAMPLE_RATE) * 600 / 1_000);
+        assert!(control.should_prebuffer_crossfade());
+        assert!(control.mixer_tapping());
+
+        // EndOfTrack sets crossfade_handoff BEFORE TrackChanged so track B's
+        // first packet never races into the outgoing sink.
+        control.handle_player_event(&PlayerEvent::EndOfTrack {
+            play_request_id: 1,
+            track_id: track_a,
+        });
+        assert!(control.take_crossfade_handoff());
+        assert!(!control.take_crossfade_handoff());
+    }
+
+    #[test]
+    fn mixer_render_taps_pre_volume_audio_during_crossfade_even_at_zero_volume() {
+        let control = AudioControl::new(DEFAULT_BUFFER_MS);
+        let tap = crate::vis::AudioTap::new();
+        control.set_tap(Arc::clone(&tap));
+        control.set_fading_active(true);
+        assert!(control.mixer_tapping());
+
+        let made = MixerSlot::default();
+        let mut render = MixerRender {
+            volume: Arc::new(AtomicU32::new(0.0f32.to_bits())),
+            soft_limit: Arc::new(AtomicBool::new(true)),
+            tap: control.tap(),
+            control: Some(Arc::clone(&control)),
+            ramp: VolumeRamp::default(),
+            source: None,
+            format: (0, 0),
+            made: Arc::clone(&made),
+        };
+        render.configure(44_100, 2);
+        let (mixer, _) = made.lock().unwrap().take().unwrap();
+        mixer.add(rodio::buffer::SamplesBuffer::new(2, 44_100, vec![0.5; 2_048]));
+        let mut out = vec![1.0; 2_048];
+        render.render(&mut out);
+        assert!(
+            out.iter().all(|s| *s == 0.0),
+            "output remains muted at zero volume"
+        );
+        let tapped = tap.window(128, 0);
+        assert!(
+            tapped.iter().any(|s| s.abs() > 0.4),
+            "visualiser tap still receives pre-volume crossfade mix at zero volume"
+        );
+    }
+
+    #[test]
+    fn drain_still_active_exits_when_fading_sink_empties_before_ramp_finishes() {
+        let (sink, mut output) = rodio::Sink::new();
+        let (interrupt, transport) = wide_open();
+        let queued = Queued::new();
+        // Queue only 5 ms of audio, then trigger a 50 ms fade-out (late-crossfade pause).
+        sink.append(chunk(5, &interrupt, &transport, &queued));
+        transport.fade_out();
+        assert!(drain_still_active(&sink, &transport));
+
+        // Pull all 5 ms so the sink drains while the 50 ms ramp is still active.
+        let samples = 5 * (SAMPLE_RATE as usize / 1_000) * NUM_CHANNELS as usize;
+        output.by_ref().take(samples + 128).for_each(drop);
+        assert!(sink.empty());
+        assert!(!transport.silent());
+        assert!(
+            !drain_still_active(&sink, &transport),
+            "empty fading sink must not stall pause drain until timeout"
+        );
     }
 }

@@ -83,12 +83,12 @@ pub fn whats_new(app: &mut App, ui: &mut egui::Ui) {
     enum FeedItem {
         Music {
             date: String,
-            album: Album,
+            album: Box<Album>,
         },
         Podcast {
             date: String,
-            show: Show,
-            episode: Episode,
+            show: Box<Show>,
+            episode: Box<Episode>,
         },
         Activity {
             sort_key: String,
@@ -123,7 +123,7 @@ pub fn whats_new(app: &mut App, ui: &mut egui::Ui) {
             let date = album.release_date.clone().unwrap_or_default();
             feed.push(FeedItem::Music {
                 date,
-                album: album.clone(),
+                album: Box::new(album.clone()),
             });
         }
     }
@@ -147,8 +147,8 @@ pub fn whats_new(app: &mut App, ui: &mut egui::Ui) {
                 }
                 feed.push(FeedItem::Podcast {
                     date,
-                    show: show.clone(),
-                    episode: ep,
+                    show: Box::new(show.clone()),
+                    episode: Box::new(ep),
                 });
             }
         }
@@ -415,10 +415,11 @@ fn whats_new_row(
         } else {
             palette.surface
         };
-        ui.painter().rect_filled(rect, CornerRadius::same(10), fill);
+        let radius = CornerRadius::same(palette.corner(10));
+        ui.painter().rect_filled(rect, radius, fill);
         ui.painter().rect_stroke(
             rect,
-            CornerRadius::same(10),
+            radius,
             egui::Stroke::new(
                 if context_here { 1.5 } else { 1.0 },
                 if context_here {

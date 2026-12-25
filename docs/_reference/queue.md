@@ -79,6 +79,17 @@ computer transfers that device's current song, position, and queue, including
 manually queued copies. A paused session stays paused. The handoff itself does
 not consume a queue row or restore an older queue saved on this computer.
 
+With Autoplay on and Repeat off, a song played on its own on this computer,
+such as one from a search, starts as the first of one list with the songs
+Spotify suggests after it. They are under **Next up** from the start, and
+Previous returns to the first song. The song shows as playing at once while
+the suggestions are looked up, and starts without them if they take longer
+than a second and a half; they then follow when it ends, or when you press
+Next. Pausing meanwhile keeps the song waiting until you press play. Next,
+Previous, another play or a device change gives it up.
+With Shuffle on, suggestions that follow later leave out the song they follow,
+or it would come round again.
+
 1. **The list shows the play order.** The top row plays next, followed by the
    rows below it.
 

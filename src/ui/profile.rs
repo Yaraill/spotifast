@@ -358,7 +358,7 @@ fn listening_banner(app: &mut App, ui: &mut egui::Ui, friend: &FriendActivity) {
     egui::Frame::new()
         .fill(palette.surface)
         .stroke(egui::Stroke::new(1.0, palette.outline))
-        .corner_radius(egui::CornerRadius::same(10))
+        .corner_radius(egui::CornerRadius::same(palette.corner(10)))
         .inner_margin(egui::Margin::symmetric(14, 10))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -399,17 +399,15 @@ fn listening_banner(app: &mut App, ui: &mut egui::Ui, friend: &FriendActivity) {
                         (&friend.context_uri, &friend.context_name)
                         && !context_name.is_empty()
                         && let Some(link) = crate::link::parse(context_uri)
-                    {
-                        if theme::link(
+                        && theme::link(
                             ui,
                             context_name,
                             theme::regular(12.5),
                             palette.secondary,
                         )
                         .clicked()
-                        {
-                            app.actions.push(Action::OpenLink(link));
-                        }
+                    {
+                        app.actions.push(Action::OpenLink(link));
                     }
                 });
             });

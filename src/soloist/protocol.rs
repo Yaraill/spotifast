@@ -5,7 +5,7 @@ use crate::{
     backend::{ApiRequest, ApiResponse, RemoteAction},
 };
 use anyhow::{Context, Result, bail};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::{
     sync::{
@@ -70,6 +70,22 @@ pub async fn receive_reconnecting(socket: &mut Socket, port: u16) -> Result<(Opt
     }
 }
 
+/// Reads out everything an idle socket has received, without waiting for
+/// more, and reports whether the socket is still open. A ping read here is
+/// answered when the next command is written.
+async fn drain(socket: &mut Socket) -> bool {
+    // The runtime notices arrivals between polls; give it that chance first.
+    tokio::task::yield_now().await;
+    loop {
+        // Unconstrained: a used-up task budget would look like an empty socket.
+        match tokio::task::unconstrained(socket.next()).now_or_never() {
+            None => return true,
+            Some(Some(Ok(Message::Close(_)) | Err(_)) | None) => return false,
+            Some(Some(Ok(_))) => {}
+        }
+    }
+}
+
 #[derive(Default)]
 struct Endpoint {
     port: Option<u16>,
@@ -81,6 +97,10 @@ pub struct Client {
     endpoint: Arc<RwLock<Endpoint>>,
     /// Soloist acknowledgements have command names, not request IDs.
     /// Keep one persistent command WebSocket per active Soloist port.
+    /// Soloist also broadcasts its state and queue on it, in the same shape
+    /// as the answers, and nobody reads it between commands: `rpc_unlocked`
+    /// reads those out before each command, or the oldest of them would be
+    /// taken for the answer.
     conn: Arc<tokio::sync::Mutex<Option<(u16, Socket)>>>,
     /// How far behind Soloist's position the sound is, in our audio route.
     audio_delay_ms: Arc<AtomicU32>,
@@ -240,10 +260,10 @@ impl Client {
     }
 
     /// Spotify's cloud playback cache can keep reporting our own Soloist as
-    /// playing for several seconds after an output-switch restart, while the
-    /// fresh local child is still paused/inactive. Replace that stale cloud
-    /// snapshot with the local child's real state so restoration never skips
-    /// seeking and resuming.
+    /// playing (or briefly report 204 None) for several seconds after an
+    /// output-switch restart, while the fresh local child is still paused or
+    /// inactive. Replace that stale or missing cloud snapshot with the local
+    /// child's real state so restoration never skips seeking and resuming.
     pub async fn reconcile_inactive_playback(&self, state: &mut Option<PlaybackState>) {
         let (port, device, active) = {
             let endpoint = self.endpoint.read().unwrap_or_else(|e| e.into_inner());
@@ -258,7 +278,8 @@ impl Client {
         let own_cloud = state.as_ref().is_some_and(|cloud| {
             cloud.device.as_ref().and_then(|d| d.id.as_deref()) == device.id.as_deref()
         });
-        if !own_cloud {
+        let empty_cloud = state.is_none();
+        if !own_cloud && !empty_cloud {
             return;
         }
         match self
@@ -270,7 +291,9 @@ impl Client {
                 self.active(local_active);
                 let delay_ms = self.audio_delay_ms.load(Ordering::Relaxed);
                 if let Ok(parsed) = playback(&local, device, delay_ms) {
-                    *state = Some(parsed);
+                    if own_cloud || parsed.is_playing || parsed.item.is_some() {
+                        *state = Some(parsed);
+                    }
                 } else if let Some(cloud) = state.as_mut() {
                     cloud.is_playing = false;
                     if let Some(d) = cloud.device.as_mut() {
@@ -304,6 +327,12 @@ impl Client {
             bail!("Soloist restarted before this command could be sent");
         }
         if conn.as_ref().is_some_and(|(bound, _)| *bound != port) {
+            *conn = None;
+        }
+        if let Some((_, socket)) = conn.as_mut()
+            && !drain(socket).await
+        {
+            log::debug!("Soloist command socket closed; reconnecting");
             *conn = None;
         }
         for attempt in 0..2 {
@@ -600,6 +629,7 @@ pub(super) fn event_position(message: &Value) -> Option<u32> {
 #[derive(Default)]
 pub(super) struct OutputPlayback {
     pub uri: Option<String>,
+    pub context_uri: Option<String>,
     pub position_ms: Option<u32>,
     pub playing: bool,
 }
@@ -611,9 +641,24 @@ impl OutputPlayback {
             *self = Self::default();
             return;
         }
+        self.observe_fields(message);
+    }
+
+    fn observe_fields(&mut self, message: &Value) {
+        if let Some(uri) = message
+            .get("context")
+            .and_then(|context| context["uri"].as_str())
+            .map(crate::link::canonical_context_uri)
+            .filter(|uri| !uri.is_empty() && uri != "spotify:webapi")
+        {
+            self.context_uri = Some(uri);
+        }
         if message.get("item").is_some() {
-            let next = message["item"]["uri"].as_str().map(str::to_owned);
-            if next != self.uri {
+            let next = message["item"]["uri"]
+                .as_str()
+                .filter(|uri| !uri.is_empty())
+                .map(str::to_owned);
+            if next.is_some() && next != self.uri {
                 self.position_ms = None;
                 self.uri = next;
             }
@@ -627,7 +672,8 @@ impl OutputPlayback {
     }
 
     /// A separate socket prevents a queued state from before the pause being
-    /// mistaken for the answer. Keep the last event if the child is unresponsive.
+    /// mistaken for the answer. Keep the last event if the child is unresponsive
+    /// or transiently reports `is_active: false` right after pausing.
     pub async fn freeze(&mut self, port: u16) {
         async fn state(socket: &mut Socket) -> Result<Value> {
             send(socket, json!({"command":"get_state"})).await?;
@@ -637,15 +683,17 @@ impl OutputPlayback {
             }
         }
         let mut was_playing = self.playing;
-        let _ = tokio::time::timeout(Duration::from_millis(400), async {
+        let _ = tokio::time::timeout(Duration::from_millis(800), async {
             let mut socket = connect(port).await?;
             if !was_playing {
-                self.observe(&state(&mut socket).await?);
+                let snapshot = state(&mut socket).await?;
+                self.observe_fields(&snapshot);
                 was_playing = self.playing;
             }
             if was_playing {
                 send(&mut socket, json!({"command":"pause"})).await?;
-                self.observe(&state(&mut socket).await?);
+                let snapshot = state(&mut socket).await?;
+                self.observe_fields(&snapshot);
             }
             Ok::<_, anyhow::Error>(())
         }).await;
@@ -664,6 +712,7 @@ fn playback(state: &Value, mut device: Device, delay_ms: u32) -> Result<Playback
         device: Some(device),
         item: item(&state["item"]),
         is_playing: active && state["status"] == "playing",
+        buffering: active && state["status"] == "buffering",
         progress_ms: Some(position_ms(&state["position"], delay_ms).unwrap_or_default()),
         context: context["uri"]
             .as_str()
@@ -713,6 +762,12 @@ mod tests {
         assert_eq!(got.item.unwrap().name(), "Song");
         assert_eq!(got.repeat_state, "track");
         assert!(got.shuffle_state);
+        assert!(!got.buffering);
+
+        let buffering_state = json!({"is_active":true,"status":"buffering","position":{"position_ms":0,"speed":0}});
+        let buffering = playback(&buffering_state, Device::default(), 0).unwrap();
+        assert!(!buffering.is_playing);
+        assert!(buffering.buffering);
     }
     #[tokio::test]
     async fn unbound_or_inactive_player_does_not_replace_remote_state() {
@@ -1163,6 +1218,192 @@ mod tests {
         assert_eq!(accepts.load(Ordering::SeqCst), 2);
     }
 
+    /// Sends one frame as Soloist does, to the command socket.
+    async fn push<S>(socket: &mut WebSocketStream<S>, body: Value)
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        socket
+            .send(Message::Text(body.to_string().into()))
+            .await
+            .unwrap();
+    }
+
+    /// Waits until everything pushed up to `marker` has reached this side of
+    /// the idle command socket, without reading any of it.
+    async fn delivered(client: &Client, marker: &str) {
+        let conn = client.conn.lock().await;
+        let MaybeTlsStream::Plain(stream) = conn.as_ref().unwrap().1.get_ref() else {
+            panic!("the local API is not encrypted");
+        };
+        let mut seen = vec![0; 64 * 1024];
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let len = stream.peek(&mut seen).await.unwrap();
+                if String::from_utf8_lossy(&seen[..len]).contains(marker) {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the broadcasts arrive");
+    }
+
+    /// Soloist broadcasts on every socket and answers without request ids, so
+    /// a broadcast nobody has read must not be taken for a later answer.
+    #[tokio::test]
+    async fn a_reused_command_socket_never_answers_with_an_earlier_broadcast() {
+        let state = |position: u32| {
+            json!({"type":"playback_state","is_active":true,"status":"playing",
+                "position":{"position_ms":position,"speed":0}})
+        };
+        let queue = |uri: &str| {
+            json!({"type":"queue_changed","upcoming":[
+                {"item":{"uri":uri,"entity_type":"track"}}]})
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // The client asks for broadcasts once its answer is in, so none of
+        // them can be read along with that answer.
+        let (broadcast, mut asked) = tokio::sync::mpsc::unbounded_channel::<&'static str>();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            push(&mut socket, json!({"type":"auth_state","logged_in":true})).await;
+            push(&mut socket, state(1)).await;
+            for answer in [
+                state(1_000),
+                state(2_000),
+                state(3_000),
+                queue("spotify:track:fresh"),
+            ] {
+                let message = socket.next().await.unwrap().unwrap();
+                let command: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+                assert_eq!(
+                    command["command"],
+                    if answer["type"] == "queue_changed" {
+                        "get_queue"
+                    } else {
+                        "get_state"
+                    }
+                );
+                push(&mut socket, answer).await;
+                let Some(marker) = asked.recv().await else {
+                    return;
+                };
+                for position in [11, 12, 13] {
+                    push(&mut socket, state(position)).await;
+                    push(&mut socket, queue("spotify:track:stale")).await;
+                }
+                push(&mut socket, json!({"type":marker})).await;
+            }
+        });
+
+        let client = Client::default();
+        client.listening(Some(port));
+        client.bind(Some(Device {
+            id: Some("soloist".into()),
+            ..Default::default()
+        }));
+        client.active(true);
+        let position = async || match client
+            .dispatch(&ApiRequest::PlaybackState { seq: 1 })
+            .await
+        {
+            Some(ApiResponse::PlaybackState {
+                result: Ok(Some(state)),
+                ..
+            }) => state.progress_ms,
+            _ => panic!("Soloist answers"),
+        };
+        // The greeting is as fresh as the socket, so it may answer the first.
+        assert!(matches!(position().await, Some(1 | 1_000)));
+        broadcast.send("flushed_1").unwrap();
+        delivered(&client, "flushed_1").await;
+        assert_eq!(position().await, Some(2_000));
+        broadcast.send("flushed_2").unwrap();
+        delivered(&client, "flushed_2").await;
+        assert_eq!(position().await, Some(3_000));
+        broadcast.send("flushed_3").unwrap();
+        delivered(&client, "flushed_3").await;
+        let queue = client
+            .rpc(
+                port,
+                json!({"command":"get_queue","limit":0}),
+                Some("queue_changed"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(queue["upcoming"][0]["item"]["uri"], "spotify:track:fresh");
+        drop(broadcast);
+        server.await.unwrap();
+    }
+
+    /// A socket found closed while it is being read out is replaced before
+    /// the command goes, so the command reaches Soloist exactly once.
+    #[tokio::test]
+    async fn a_closed_command_socket_is_replaced_before_the_command_is_sent() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (close, asked) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut old = tokio_tungstenite::accept_async(stream).await.unwrap();
+            old.next().await.unwrap().unwrap();
+            push(&mut old, json!({"type":"command_result","command":"pause"})).await;
+            asked.await.unwrap();
+            push(
+                &mut old,
+                json!({"type":"command_result","command":"skip_next"}),
+            )
+            .await;
+            push(&mut old, json!({"type":"last_words"})).await;
+            old.close(None).await.unwrap();
+
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut new = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let message = new.next().await.unwrap().unwrap();
+            let command: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+            assert_eq!(command["command"], "skip_next");
+            push(
+                &mut new,
+                json!({"type":"command_result","command":"skip_next"}),
+            )
+            .await;
+            // What the old socket still delivers: a command, had one been sent.
+            let mut late = Vec::new();
+            while let Some(Ok(message)) = old.next().await {
+                if message.is_text() {
+                    late.push(message);
+                }
+            }
+            late
+        });
+
+        let client = Client::default();
+        client.listening(Some(port));
+        client.bind(Some(Device {
+            id: Some("soloist".into()),
+            ..Default::default()
+        }));
+        assert!(matches!(
+            client.dispatch(&remote(RemoteAction::Pause)).await,
+            Some(ApiResponse::Remote { result: Ok(()), .. })
+        ));
+        close.send(()).unwrap();
+        delivered(&client, "last_words").await;
+        assert!(matches!(
+            client.dispatch(&remote(RemoteAction::Next)).await,
+            Some(ApiResponse::Remote { result: Ok(()), .. })
+        ));
+        let late = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("the command goes to a new socket")
+            .unwrap();
+        assert!(late.is_empty(), "sent once, not twice");
+    }
+
     #[tokio::test]
     async fn shuffle_play_routes_plain_context_over_soloist_ws_and_retries_restricted_shuffle() {
         for initial_error in [false, true] {
@@ -1310,5 +1551,105 @@ mod tests {
         client.reconcile_inactive_playback(&mut other).await;
         assert!(other.as_ref().unwrap().is_playing);
         assert_eq!(other.as_ref().unwrap().progress_ms, Some(12_000));
+    }
+
+    #[tokio::test]
+    async fn inactive_soloist_populates_retained_state_when_cloud_returns_none() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let msg = socket.next().await.unwrap().unwrap();
+            let cmd: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+            assert_eq!(cmd["command"], "get_state");
+            socket
+                .send(Message::Text(
+                    json!({
+                        "type": "playback_state",
+                        "is_active": false,
+                        "status": "paused",
+                        "volume": 65,
+                        "context": { "uri": "spotify:playlist:pl1", "entity_type": "playlist" },
+                        "item": {
+                            "uri": "spotify:track:retained",
+                            "entity_type": "track",
+                            "decorations": {
+                                "identity": { "name": "Retained" },
+                                "playback": { "duration_ms": 180_000 }
+                            }
+                        },
+                        "position": { "position_ms": 12_000, "timestamp_ms": 0, "speed": 0.0 }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+        });
+
+        let client = Client::default();
+        client.listening(Some(port));
+        client.bind(Some(Device {
+            id: Some("soloist".into()),
+            name: "Soloist".into(),
+            ..Default::default()
+        }));
+
+        let mut state: Option<PlaybackState> = None;
+        client.reconcile_inactive_playback(&mut state).await;
+        server.await.unwrap();
+        let reconciled = state.expect("local retained state must fill empty cloud response");
+        assert!(!reconciled.is_playing);
+        assert_eq!(
+            reconciled.item.as_ref().map(|item| item.uri()),
+            Some("spotify:track:retained")
+        );
+        assert_eq!(
+            reconciled.context.as_ref().map(|c| c.uri.as_str()),
+            Some("spotify:playlist:pl1")
+        );
+    }
+
+    #[tokio::test]
+    async fn output_freeze_preserves_context_and_track_even_if_post_pause_is_inactive() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            for expected in ["pause", "get_state"] {
+                let message = socket.next().await.unwrap().unwrap();
+                let command: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+                assert_eq!(command["command"], expected);
+            }
+            socket
+                .send(Message::Text(
+                    json!({
+                        "type": "playback_state",
+                        "is_active": false,
+                        "status": "paused",
+                        "item": null,
+                        "position": { "position_ms": 51_200 }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+        });
+        let mut playback = OutputPlayback::default();
+        playback.observe(&json!({
+            "status": "playing",
+            "context": { "uri": "spotify:playlist:pl1?sessionId=abc" },
+            "item": { "uri": "spotify:track:a" }
+        }));
+        playback.observe(&json!({ "type": "position_sync", "position_ms": 50_000 }));
+        playback.freeze(port).await;
+        server.await.unwrap();
+        assert_eq!(playback.uri.as_deref(), Some("spotify:track:a"));
+        assert_eq!(playback.context_uri.as_deref(), Some("spotify:playlist:pl1"));
+        assert_eq!(playback.position_ms, Some(51_200));
+        assert!(playback.playing);
     }
 }

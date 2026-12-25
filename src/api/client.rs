@@ -895,7 +895,8 @@ impl ApiClient {
 
     /// Starts `request` with `shuffle` enabled or disabled, falling back to
     /// play-first when the active context rejects `toggling_shuffle` with 403
-    /// "Restriction violated".
+    /// "Restriction violated", or when targeting a specific inactive device
+    /// returns 404 (no active session yet, e.g. right after a Soloist restart).
     pub async fn shuffle_play_mode(
         &self,
         device_id: Option<&str>,
@@ -916,6 +917,15 @@ impl ApiClient {
                     if let Err(error) = self.set_shuffle(shuffle, device_id).await {
                         log::warn!("Shuffle after starting failed: {error}");
                     }
+                }
+                Ok(())
+            }
+            Err(ApiError::Status { status: 404, .. }) if device_id.is_some() => {
+                self.play(device_id, Some(request)).await?;
+                if (!shuffle || request.context_uri.is_some())
+                    && let Err(error) = self.set_shuffle(shuffle, device_id).await
+                {
+                    log::warn!("Shuffle after activating device failed: {error}");
                 }
                 Ok(())
             }
@@ -1872,6 +1882,67 @@ mod tests {
             assert_eq!(result.is_ok(), started, "{replies:?}: {result:?}");
             assert_eq!(server.await.unwrap(), expected, "{replies:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn shuffle_play_activates_inactive_target_device_on_404() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let replies = [
+                (
+                    404u16,
+                    r#"{"error":{"status":404,"message":"Player command failed: No active device found"}}"#,
+                ),
+                (204, ""),
+                (204, ""),
+            ];
+            let mut paths = Vec::new();
+            for (status, body) in replies {
+                let (mut socket, _) =
+                    tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(socket.read_u8().await.unwrap());
+                }
+                let head = String::from_utf8(head).unwrap();
+                let length = head
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .and_then(|length| length.trim().parse().ok())
+                    })
+                    .unwrap_or(0);
+                socket.read_exact(&mut vec![0; length]).await.unwrap();
+                let path = head.split(' ').nth(1).unwrap().split('?').next().unwrap();
+                paths.push(path.trim_start_matches("/me/player/").to_string());
+                let response = if status == 204 {
+                    "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                } else {
+                    format!(
+                        "HTTP/1.1 {status} Not Found\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+            paths
+        });
+        let client = client_with_token(Some(format!("http://{address}")), "test-only");
+        client
+            .shuffle_play(
+                Some("soloist"),
+                &PlayRequest::context("spotify:playlist:p1"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(server.await.unwrap(), ["shuffle", "play", "shuffle"]);
     }
 
     fn client_with_token(base_url: Option<String>, access_token: &str) -> ApiClient {

@@ -6,6 +6,9 @@ pub const LEVELS: [u8; 4] = [2, 3, 4, 5];
 pub struct Prefs {
     pub quality: Option<u8>,
     pub normalize: bool,
+    pub crossfade_secs: u8,
+    pub gapless: bool,
+    pub autoplay: bool,
 }
 
 impl Default for Prefs {
@@ -13,20 +16,29 @@ impl Default for Prefs {
         Self {
             quality: None,
             normalize: true,
+            crossfade_secs: 0,
+            gapless: true,
+            autoplay: true,
         }
     }
 }
 
 impl Prefs {
-    fn entries(&self) -> [(&'static str, Option<String>); 3] {
+    fn entries(&self) -> [(&'static str, Option<String>); 7] {
         let quality = self
             .quality
             .filter(|level| LEVELS.contains(level))
             .map(|level| level.to_string());
+        let crossfade_secs = self.crossfade_secs.min(12);
+        let crossfade_ms = u32::from(crossfade_secs) * 1_000;
         [
             ("audio.play_bitrate_enumeration", quality.clone()),
             ("audio.play_bitrate_non_metered_enumeration", quality),
             ("audio.normalize_v2", Some(self.normalize.to_string())),
+            ("audio.crossfade_v2", Some((crossfade_secs > 0).to_string())),
+            ("audio.crossfade.time_v2", Some(crossfade_ms.to_string())),
+            ("audio.gapless_v2", Some(self.gapless.to_string())),
+            ("player.autoplay", Some(self.autoplay.to_string())),
         ]
     }
 }
@@ -259,15 +271,39 @@ mod tests {
         let lossless = Prefs {
             quality: Some(5),
             normalize: false,
+            crossfade_secs: 7,
+            gapless: true,
+            autoplay: true,
         };
         let written = with_prefs(text, &lossless);
         assert!(written.starts_with("app.locale=\"en\"\naudio.gapless_migrated_to_ps=true\n"));
         assert!(written.contains("audio.play_bitrate_enumeration=5\n"));
         assert!(written.contains("audio.play_bitrate_non_metered_enumeration=5\n"));
         assert!(written.contains("audio.normalize_v2=false\n"));
+        assert!(written.contains("audio.crossfade_v2=true\n"));
+        assert!(written.contains("audio.crossfade.time_v2=7000\n"));
+        assert!(written.contains("audio.gapless_v2=true\n"));
+        assert!(written.contains("player.autoplay=true\n"));
         assert_eq!(with_prefs(&written, &lossless), written);
         let default = with_prefs(&written, &Prefs::default());
         assert!(!default.contains("play_bitrate"));
         assert!(default.contains("audio.normalize_v2=true\n"));
+        assert!(default.contains("audio.crossfade_v2=false\n"));
+        assert!(default.contains("audio.crossfade.time_v2=0\n"));
+        assert!(default.contains("audio.gapless_v2=true\n"));
+        assert!(default.contains("player.autoplay=true\n"));
+        let clamped = with_prefs(
+            "",
+            &Prefs {
+                crossfade_secs: 99,
+                gapless: false,
+                autoplay: false,
+                ..Prefs::default()
+            },
+        );
+        assert!(clamped.contains("audio.crossfade_v2=true\n"));
+        assert!(clamped.contains("audio.crossfade.time_v2=12000\n"));
+        assert!(clamped.contains("audio.gapless_v2=false\n"));
+        assert!(clamped.contains("player.autoplay=false\n"));
     }
 }

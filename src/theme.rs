@@ -52,6 +52,11 @@ pub struct Palette {
         skip_serializing_if = "Palette::is_designed_glass"
     )]
     pub glass_strength: f32,
+    /// Hard-edged architectural geometry (tight corners and crisp structural
+    /// outlines) used by the Monolith theme. Older caches and custom palettes
+    /// default to false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sharp: bool,
 }
 
 /// Piecewise-linear interpolation along `(0%, 40%, 80%, 100%)` intensity stops.
@@ -103,6 +108,92 @@ impl Palette {
             tint: Color32::TRANSPARENT,
             glass: false,
             glass_strength: 1.0,
+            sharp: false,
+        }
+    }
+
+    /// Matte carbon studio hardware theme: near-black steel surfaces, crisp
+    /// structural borders, tight corners, and a restrained crimson signal
+    /// accent. Serious and utilitarian without playful glow or pill chrome.
+    pub fn monolith() -> Self {
+        Self {
+            dark: true,
+            window: Color32::from_rgb(0x07, 0x08, 0x09),
+            panel: Color32::from_rgb(0x0d, 0x0e, 0x10),
+            surface: Color32::from_rgb(0x14, 0x16, 0x19),
+            surface_hover: Color32::from_rgb(0x1d, 0x20, 0x25),
+            surface_active: Color32::from_rgb(0x26, 0x2a, 0x31),
+            outline: Color32::from_rgb(0x2e, 0x33, 0x3b),
+            text: Color32::from_rgb(0xf0, 0xf2, 0xf5),
+            secondary: Color32::from_rgb(0x94, 0x9b, 0xa6),
+            dim: Color32::from_rgb(0x6a, 0x71, 0x7e),
+            accent: Color32::from_rgb(0xd6, 0x28, 0x28),
+            accent_hover: Color32::from_rgb(0xea, 0x3b, 0x3b),
+            on_accent: Color32::WHITE,
+            danger: Color32::from_rgb(0xef, 0x44, 0x44),
+            warning: Color32::from_rgb(0xd9, 0x9b, 0x38),
+            overlay: Color32::from_rgb(0x14, 0x16, 0x19),
+            shadow: Color32::from_black_alpha(190),
+            tint: Color32::TRANSPARENT,
+            glass: false,
+            glass_strength: 1.0,
+            sharp: true,
+        }
+    }
+
+    /// Neutral mastering-console dark theme: zero blue cast, balanced charcoal
+    /// planes, and a warm studio amber-gold accent built for long sessions.
+    pub fn graphite() -> Self {
+        Self {
+            dark: true,
+            window: Color32::from_rgb(0x11, 0x11, 0x13),
+            panel: Color32::from_rgb(0x17, 0x17, 0x1a),
+            surface: Color32::from_rgb(0x20, 0x20, 0x24),
+            surface_hover: Color32::from_rgb(0x2a, 0x2a, 0x30),
+            surface_active: Color32::from_rgb(0x34, 0x34, 0x3c),
+            outline: Color32::from_rgb(0x2f, 0x2f, 0x37),
+            text: Color32::from_rgb(0xf2, 0xf2, 0xf4),
+            secondary: Color32::from_rgb(0xa0, 0xa0, 0xaa),
+            dim: Color32::from_rgb(0x69, 0x69, 0x73),
+            accent: Color32::from_rgb(0xe0, 0x9f, 0x3e),
+            accent_hover: Color32::from_rgb(0xeb, 0xb1, 0x58),
+            on_accent: Color32::from_rgb(0x14, 0x0e, 0x05),
+            danger: Color32::from_rgb(0xe5, 0x5c, 0x6a),
+            warning: Color32::from_rgb(0xf0, 0xb4, 0x4c),
+            overlay: Color32::from_rgb(0x1d, 0x1d, 0x21),
+            shadow: Color32::from_black_alpha(160),
+            tint: Color32::TRANSPARENT,
+            glass: false,
+            glass_strength: 1.0,
+            sharp: false,
+        }
+    }
+
+    /// Deep oceanic midnight slate with crisp ice-blue highlights and a clean
+    /// glacial cyan accent.
+    pub fn abyss() -> Self {
+        Self {
+            dark: true,
+            window: Color32::from_rgb(0x07, 0x0b, 0x14),
+            panel: Color32::from_rgb(0x0c, 0x12, 0x20),
+            surface: Color32::from_rgb(0x13, 0x1c, 0x30),
+            surface_hover: Color32::from_rgb(0x1b, 0x27, 0x42),
+            surface_active: Color32::from_rgb(0x24, 0x34, 0x56),
+            outline: Color32::from_rgb(0x1f, 0x2e, 0x4d),
+            text: Color32::from_rgb(0xec, 0xf2, 0xfc),
+            secondary: Color32::from_rgb(0x94, 0xa6, 0xc4),
+            dim: Color32::from_rgb(0x5a, 0x6d, 0x8c),
+            accent: Color32::from_rgb(0x38, 0xbd, 0xf8),
+            accent_hover: Color32::from_rgb(0x60, 0xcc, 0xfa),
+            on_accent: Color32::from_rgb(0x04, 0x13, 0x1c),
+            danger: Color32::from_rgb(0xf8, 0x71, 0x71),
+            warning: Color32::from_rgb(0xf5, 0xc0, 0x5b),
+            overlay: Color32::from_rgb(0x11, 0x1a, 0x2c),
+            shadow: Color32::from_black_alpha(170),
+            tint: Color32::from_rgba_unmultiplied(0x38, 0xbd, 0xf8, 18),
+            glass: false,
+            glass_strength: 1.0,
+            sharp: false,
         }
     }
 
@@ -149,6 +240,7 @@ impl Palette {
             tint: Color32::TRANSPARENT,
             glass: true,
             glass_strength: strength,
+            sharp: false,
         }
     }
 
@@ -202,6 +294,7 @@ impl Palette {
             tint: Color32::TRANSPARENT,
             glass: false,
             glass_strength: 1.0,
+            sharp: false,
         }
     }
 
@@ -239,6 +332,34 @@ impl Palette {
             tint: Color32::from_rgba_unmultiplied(0x1e, 0xd7, 0x60, 22),
             glass: true,
             glass_strength: strength,
+            sharp: false,
+        }
+    }
+
+    /// Clamps corner radii to crisp architectural edges for sharp studio themes
+    /// (`Monolith`) while leaving every other theme's radius untouched.
+    pub const fn corner(&self, normal: u8) -> u8 {
+        if !self.sharp {
+            return normal;
+        }
+        if normal >= 10 {
+            SHARP_PANEL
+        } else if normal >= 8 {
+            SHARP_MENU
+        } else if normal >= 4 {
+            SHARP_CONTROL
+        } else {
+            normal
+        }
+    }
+
+    /// Pill radius for chips and buttons: a tight [`SHARP_CONTROL`] corner in
+    /// sharp themes, or a full half-height capsule in rounded themes.
+    pub fn pill_radius(&self, height: f32) -> f32 {
+        if self.sharp {
+            f32::from(SHARP_CONTROL)
+        } else {
+            height / 2.0
         }
     }
 
@@ -648,6 +769,13 @@ fn status_detail(status: Option<fastframe_theme::Status>, locale: Locale) -> Cow
 
 pub const RADIUS: u8 = 8;
 pub const RADIUS_SMALL: u8 = 4;
+/// Corners of the sharp studio theme (`Monolith`), squared but not hard:
+/// buttons, chips and fields.
+pub const SHARP_CONTROL: u8 = 4;
+/// Menus, popovers and medium cards in the sharp theme.
+pub const SHARP_MENU: u8 = 5;
+/// Windows, dialogs and large cards in the sharp theme.
+pub const SHARP_PANEL: u8 = 6;
 pub const FLOATING_GAP: f32 = 6.0;
 pub const FLOATING_RADIUS: u8 = 14;
 pub const SIDEBAR_RAIL_WIDTH: f32 = 68.0;
@@ -765,21 +893,30 @@ fn apply_to_style(style: &mut egui::Style, palette: &Palette) {
     visuals.selection.bg_fill = palette.accent.gamma_multiply(0.35);
     visuals.selection.stroke = Stroke::new(1.0, palette.accent);
     visuals.window_stroke = Stroke::new(1.0, palette.outline);
-    visuals.window_corner_radius = CornerRadius::same(RADIUS + 2);
-    visuals.menu_corner_radius = CornerRadius::same(RADIUS);
+    visuals.window_corner_radius = CornerRadius::same(if palette.sharp {
+        SHARP_PANEL
+    } else {
+        RADIUS + 2
+    });
+    visuals.menu_corner_radius =
+        CornerRadius::same(if palette.sharp { SHARP_MENU } else { RADIUS });
     visuals.window_shadow = egui::epaint::Shadow {
         offset: [0, 6],
-        blur: 24,
+        blur: if palette.sharp { 14 } else { 24 },
         spread: 0,
         color: palette.shadow,
     };
     visuals.popup_shadow = egui::epaint::Shadow {
         offset: [0, 4],
-        blur: 16,
+        blur: if palette.sharp { 10 } else { 16 },
         spread: 0,
         color: palette.shadow,
     };
-    let corner = CornerRadius::same(RADIUS_SMALL + 2);
+    let corner = CornerRadius::same(if palette.sharp {
+        SHARP_CONTROL
+    } else {
+        RADIUS_SMALL + 2
+    });
     for widget in [
         &mut visuals.widgets.inactive,
         &mut visuals.widgets.hovered,
@@ -1305,19 +1442,22 @@ pub fn circle_spinner(
 }
 
 /// A pill-shaped text button: filled for the primary action, outlined
-/// otherwise (fastframe-ui's `Pill`).
-pub fn pill_button(ui: &mut egui::Ui, _palette: &Palette, label: &str, primary: bool) -> Response {
+/// otherwise (fastframe-ui's `Pill`), or hard-edged architectural chrome in
+/// sharp studio themes.
+pub fn pill_button(ui: &mut egui::Ui, palette: &Palette, label: &str, primary: bool) -> Response {
     let role = if primary {
         fastframe_ui::ButtonRole::Primary
     } else {
         fastframe_ui::ButtonRole::default()
     };
-    ui.add(
-        fastframe_ui::Button::new(label)
-            .role(role)
-            .size(fastframe_ui::Size::Medium)
-            .style(&fastframe_ui::button_styles::Pill),
-    )
+    let button = fastframe_ui::Button::new(label)
+        .role(role)
+        .size(fastframe_ui::Size::Medium);
+    if palette.sharp {
+        ui.add(button.style(&crate::look::SHARP_BUTTON))
+    } else {
+        ui.add(button.style(&fastframe_ui::button_styles::Pill))
+    }
 }
 
 /// A muted button with an icon and label, for row and header actions.
@@ -1410,7 +1550,16 @@ fn soft_button_inner(
         } else {
             palette.surface
         };
-        ui.painter().rect_filled(rect, rect.height() / 2.0, fill);
+        let radius = palette.pill_radius(rect.height());
+        ui.painter().rect_filled(rect, radius, fill);
+        if palette.sharp && !active {
+            ui.painter().rect_stroke(
+                rect,
+                radius,
+                Stroke::new(1.0, palette.outline),
+                egui::StrokeKind::Inside,
+            );
+        }
         let mut x = rect.left() + padding.x;
         if let Some(icon) = icon {
             let icon = if dismiss.is_some() && hovered {
@@ -1465,7 +1614,7 @@ pub fn accent_chip(ui: &mut egui::Ui, palette: &Palette, label: &str, active: bo
         } else {
             palette.surface
         };
-        let radius = rect.height() / 2.0;
+        let radius = palette.pill_radius(rect.height());
         ui.painter().rect_filled(rect, radius, fill);
         if !active {
             ui.painter().rect_stroke(
@@ -1491,7 +1640,7 @@ pub fn accent_chip(ui: &mut egui::Ui, palette: &Palette, label: &str, active: bo
 
 /// Paints a rounded floating surface card inside a docked panel container.
 pub fn paint_floating_panel(ui: &egui::Ui, palette: &Palette, rect: egui::Rect) {
-    let radius = CornerRadius::same(FLOATING_RADIUS);
+    let radius = CornerRadius::same(palette.corner(FLOATING_RADIUS));
     ui.painter()
         .rect_filled(rect, radius, palette.chrome_fill());
     ui.painter().rect_stroke(
@@ -1695,6 +1844,35 @@ pub fn subtle(ui: &mut egui::Ui, palette: &Palette, label: &str) -> Response {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// Monolith's corners are tight but softened; every other theme keeps
+    /// the radius it asked for.
+    #[test]
+    fn sharp_corners_follow_their_size_and_other_themes_keep_theirs() {
+        let sharp = Palette::monolith();
+        let dark = Palette::dark();
+        for (normal, expected) in [(14, 6), (10, 6), (8, 5), (6, 4), (4, 4), (2, 2)] {
+            assert_eq!(sharp.corner(normal), expected, "corner({normal})");
+            assert_eq!(dark.corner(normal), normal);
+        }
+        assert_eq!(sharp.pill_radius(32.0), 4.0);
+        assert_eq!(dark.pill_radius(32.0), 16.0);
+    }
+
+    /// The soft button knows the sharp theme by its control corners alone.
+    #[test]
+    fn the_soft_button_recognises_only_the_sharp_theme() {
+        let ctx = egui::Context::default();
+        for (palette, sharp) in [
+            (Palette::monolith(), true),
+            (Palette::dark(), false),
+            (Palette::light(), false),
+        ] {
+            apply(&ctx, &palette);
+            let style = ctx.global_style();
+            assert_eq!(crate::look::is_sharp(&style.visuals), sharp);
+        }
+    }
 
     /// The play disc's hover follows the palette's text (#1426): the
     /// built-in dark theme's is white as it always was, a custom theme's

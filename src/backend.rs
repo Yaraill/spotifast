@@ -1008,12 +1008,27 @@ pub enum Command {
         context_uri: String,
         seed_track: Option<String>,
     },
-    /// Internal: smart shuffle recommendations finished resolving for the
+    /// Smart shuffle recommendations finished resolving for the
     /// session they started in.
     SmartShuffleResolved {
         session_generation: u64,
         generation: u64,
         context_uri: String,
+        result: Result<Vec<String>, String>,
+    },
+    /// Update the live Autoplay flag on the backend and Soloist client.
+    SetAutoplay(bool),
+    /// Resolve similar songs to continue playback after a standalone track or
+    /// finished track list when repeat is off.
+    AutoplayTracks {
+        generation: u64,
+        seed: String,
+    },
+    /// Internal: similar-songs autoplay resolution finished for this session.
+    AutoplayTracksResolved {
+        session_generation: u64,
+        generation: u64,
+        seed: String,
         result: Result<Vec<String>, String>,
     },
     SetPrereleaseSaved {
@@ -1239,6 +1254,12 @@ pub enum Event {
         context_uri: String,
         result: Result<Vec<String>, String>,
     },
+    /// Similar songs resolved for autoplay continuation after `seed`.
+    AutoplayTracks {
+        generation: u64,
+        seed: String,
+        result: Result<Vec<String>, String>,
+    },
     Prerelease {
         uri: String,
         generation: u64,
@@ -1320,6 +1341,8 @@ pub struct Backend {
     #[cfg(test)]
     remote_play_requests: std::sync::Mutex<Vec<ApiRequest>>,
     #[cfg(test)]
+    remote_actions: std::sync::Mutex<Vec<RemoteAction>>,
+    #[cfg(test)]
     remote_shuffle_requests: std::sync::Mutex<Vec<ApiRequest>>,
     #[cfg(test)]
     transfer_requests: std::sync::Mutex<Vec<ApiRequest>>,
@@ -1344,6 +1367,8 @@ pub struct Backend {
         std::sync::Mutex<Vec<crate::account_cache::Cache<crate::model::HomeSnapshot>>>,
     #[cfg(test)]
     top_tracks_requests: std::sync::Mutex<Vec<(TopPeriod, u32, bool, u64)>>,
+    #[cfg(test)]
+    autoplay_track_requests: std::sync::Mutex<Vec<(u64, String)>>,
 }
 
 impl Backend {
@@ -1425,6 +1450,8 @@ impl Backend {
             #[cfg(test)]
             remote_play_requests: std::sync::Mutex::new(Vec::new()),
             #[cfg(test)]
+            remote_actions: std::sync::Mutex::new(Vec::new()),
+            #[cfg(test)]
             remote_shuffle_requests: std::sync::Mutex::new(Vec::new()),
             #[cfg(test)]
             transfer_requests: std::sync::Mutex::new(Vec::new()),
@@ -1448,6 +1475,8 @@ impl Backend {
             home_cache_stores: std::sync::Mutex::new(Vec::new()),
             #[cfg(test)]
             top_tracks_requests: std::sync::Mutex::new(Vec::new()),
+            #[cfg(test)]
+            autoplay_track_requests: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -1491,6 +1520,13 @@ impl Backend {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .push(cache.clone());
+        }
+        #[cfg(test)]
+        if let Command::AutoplayTracks { generation, seed } = &command {
+            self.autoplay_track_requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push((*generation, seed.clone()));
         }
         if self.offline
             && !matches!(
@@ -1547,6 +1583,13 @@ impl Backend {
                 | ApiRequest::AddManyToQueue { .. }
         ) {
             self.queue_requests.lock().unwrap().push(request.clone());
+        }
+        #[cfg(test)]
+        if let ApiRequest::Remote { action, .. } = &request {
+            self.remote_actions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(*action);
         }
         #[cfg(test)]
         if matches!(
@@ -1707,6 +1750,16 @@ impl Backend {
     }
 
     #[cfg(test)]
+    pub(crate) fn take_autoplay_track_requests(&self) -> Vec<(u64, String)> {
+        std::mem::take(
+            &mut *self
+                .autoplay_track_requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    }
+
+    #[cfg(test)]
     pub fn take_playlist_item_requests(&self) -> Vec<(String, u32, u64)> {
         std::mem::take(
             &mut *self
@@ -1741,6 +1794,16 @@ impl Backend {
         std::mem::take(
             &mut *self
                 .remote_play_requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_remote_actions(&self) -> Vec<RemoteAction> {
+        std::mem::take(
+            &mut *self
+                .remote_actions
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()),
         )
@@ -2613,6 +2676,15 @@ impl Worker {
                     self.resume_engine();
                 }
                 Command::ApplyProxy { request, config } => self.change_proxy(request, config, None),
+                Command::Player(PlayerCommand::Crossfade(secs)) => {
+                    let secs = secs.min(crate::sink::MAX_CROSSFADE_SECS);
+                    self.engine_config.crossfade_secs = secs;
+                    if let Some(engine) = &self.engine {
+                        let _ = engine.command(PlayerCommand::Crossfade(secs));
+                    } else if let Some(kept) = &self.kept_player {
+                        kept.set_crossfade_secs(secs);
+                    }
+                }
                 Command::Player(command) => {
                     if matches!(&command, PlayerCommand::Load(_)) {
                         self.resume = None;
@@ -3128,6 +3200,29 @@ impl Worker {
                         self.emit(Event::SmartShuffle {
                             generation,
                             context_uri,
+                            result,
+                        });
+                    }
+                }
+                Command::SetAutoplay(enabled) => {
+                    self.engine_config.autoplay = enabled;
+                    if let Some(soloist) = &self.soloist {
+                        soloist.client.set_autoplay(enabled);
+                    }
+                }
+                Command::AutoplayTracks { generation, seed } => {
+                    self.fetch_autoplay_tracks(generation, seed);
+                }
+                Command::AutoplayTracksResolved {
+                    session_generation,
+                    generation,
+                    seed,
+                    result,
+                } => {
+                    if self.signed_in && session_generation == *self.session.borrow() {
+                        self.emit(Event::AutoplayTracks {
+                            generation,
+                            seed,
                             result,
                         });
                     }
@@ -4927,6 +5022,180 @@ impl Worker {
                 session_generation,
                 generation,
                 context_uri,
+                result,
+            });
+        });
+    }
+
+    /// Resolves similar songs to follow `seed` when playback ends with repeat
+    /// off. Prefers Spotify's autoplay continuation and Song Radio over the
+    /// streaming session (which works alongside both built-in playback and
+    /// Soloist), then falls back to Web API recommendations and artist/related
+    /// top tracks when no streaming session is connected.
+    fn fetch_autoplay_tracks(&self, generation: u64, seed: String) {
+        if !self.signed_in {
+            return;
+        }
+        let session_generation = *self.session.borrow();
+        let engine = self.engine.clone();
+        let api = Arc::clone(&self.api);
+        let commands = self.commands.clone();
+        let mut cancelled = self.session.subscribe();
+        tokio::spawn(async move {
+            let clean = |uris: Vec<String>, seed: &str| -> Vec<String> {
+                let mut seen = HashSet::new();
+                seen.insert(seed.to_owned());
+                let mut out = Vec::new();
+                for uri in uris {
+                    if uri.starts_with("spotify:track:") && seen.insert(uri.clone()) {
+                        out.push(uri);
+                    }
+                }
+                out
+            };
+
+            let fetch = async {
+                let session_engine = engine.as_deref().filter(|engine| {
+                    same_account(&engine.session().username(), api.account().as_ref())
+                });
+                if let Some(engine) = session_engine {
+                    if let Ok(Ok(tracks)) =
+                        tokio::time::timeout(RADIO_TIMEOUT, engine.autoplay_tracks(&seed)).await
+                    {
+                        let cleaned = clean(tracks, &seed);
+                        if !cleaned.is_empty() {
+                            return Ok(cleaned);
+                        }
+                    }
+                    if let Some(station) = crate::util::station_uri(&seed)
+                        && let Ok(Ok(tracks)) = tokio::time::timeout(
+                            RADIO_TIMEOUT,
+                            session_reads::station(engine.session(), &station),
+                        )
+                        .await
+                    {
+                        let cleaned =
+                            clean(tracks.into_iter().map(|t| t.uri).collect(), &seed);
+                        if !cleaned.is_empty() {
+                            return Ok(cleaned);
+                        }
+                    }
+                }
+
+                // Fallback when autoplay context and song radio are empty or
+                // unavailable: try session-backed artist top / related tracks
+                // (works on post-Nov-2024 personal apps) before Web API.
+                let Some(track_id) = seed
+                    .strip_prefix("spotify:track:")
+                    .filter(|id| !id.is_empty() && !id.contains(':'))
+                else {
+                    return Err("invalid autoplay seed".to_owned());
+                };
+
+                if let Ok(client) = api.client_for(Operation::UnsupportedDevelopmentMode).await
+                    && let Ok(Ok(tracks)) = tokio::time::timeout(
+                        RADIO_TIMEOUT,
+                        client.recommendations(&[track_id.to_owned()], &[], 25),
+                    )
+                    .await
+                {
+                    let cleaned = clean(tracks.into_iter().map(|t| t.uri).collect(), &seed);
+                    if !cleaned.is_empty() {
+                        return Ok(cleaned);
+                    }
+                }
+
+                let mut collected = Vec::new();
+                if let Ok(catalog) = api.client_for(Operation::Catalog).await
+                    && let Ok(Ok(track)) =
+                        tokio::time::timeout(RADIO_TIMEOUT, catalog.track(track_id)).await
+                    && let Some(artist_id) = track
+                        .artists
+                        .first()
+                        .and_then(|a| a.id.as_deref())
+                        .filter(|id| !id.is_empty())
+                {
+                    if let Some(engine) = session_engine {
+                        if let Ok(Ok(top)) = tokio::time::timeout(
+                            RADIO_TIMEOUT,
+                            session_reads::artist_top_tracks(engine.session(), artist_id),
+                        )
+                        .await
+                        {
+                            collected.extend(top.into_iter().map(|t| t.uri));
+                        }
+                        if let Ok(Ok(related)) = tokio::time::timeout(
+                            RADIO_TIMEOUT,
+                            session_reads::related_artists(engine.session(), &catalog, artist_id),
+                        )
+                        .await
+                        {
+                            for peer in related.into_iter().take(2) {
+                                if peer.id.is_empty() {
+                                    continue;
+                                }
+                                if let Ok(Ok(top)) = tokio::time::timeout(
+                                    RADIO_TIMEOUT,
+                                    session_reads::artist_top_tracks(engine.session(), &peer.id),
+                                )
+                                .await
+                                {
+                                    collected.extend(top.into_iter().take(6).map(|t| t.uri));
+                                }
+                            }
+                        }
+                    }
+                    if collected.is_empty()
+                        && let Ok(top_client) = api.client_for(Operation::ArtistTopTracks).await
+                        && let Ok(Ok(top)) = tokio::time::timeout(
+                            RADIO_TIMEOUT,
+                            top_client.artist_top_tracks(artist_id),
+                        )
+                        .await
+                    {
+                        collected.extend(top.into_iter().map(|t| t.uri));
+                    }
+                    if collected.len() < 8
+                        && let Ok(rel_client) = api.client_for(Operation::RelatedArtists).await
+                        && let Ok(Ok(related)) = tokio::time::timeout(
+                            RADIO_TIMEOUT,
+                            rel_client.related_artists(artist_id),
+                        )
+                        .await
+                        && let Ok(top_client) = api.client_for(Operation::ArtistTopTracks).await
+                    {
+                        for peer in related.into_iter().take(2) {
+                            if peer.id.is_empty() {
+                                continue;
+                            }
+                            if let Ok(Ok(top)) = tokio::time::timeout(
+                                RADIO_TIMEOUT,
+                                top_client.artist_top_tracks(&peer.id),
+                            )
+                            .await
+                            {
+                                collected.extend(top.into_iter().take(6).map(|t| t.uri));
+                            }
+                        }
+                    }
+                }
+                let cleaned = clean(collected, &seed);
+                if cleaned.is_empty() {
+                    Err("no similar songs available".to_owned())
+                } else {
+                    Ok(cleaned)
+                }
+            };
+
+            let result = tokio::select! {
+                biased;
+                _ = cancelled.changed() => return,
+                result = fetch => result,
+            };
+            let _ = commands.send(Command::AutoplayTracksResolved {
+                session_generation,
+                generation,
+                seed,
                 result,
             });
         });
@@ -10932,6 +11201,36 @@ mod tests {
             events
                 .try_iter()
                 .all(|event| !matches!(event, Event::Playback(LocalPlayback::Failed(_))))
+        );
+    }
+
+    #[test]
+    fn crossfade_command_updates_engine_config_without_error_when_disconnected() {
+        let (runtime, mut worker, events) =
+            super::authorization_tests::worker("crossfade-disconnected");
+        let _entered = runtime.enter();
+        assert_eq!(worker.engine_config.crossfade_secs, 0);
+        assert!(worker.engine.is_none());
+
+        let (commands, receiver) = mpsc::unbounded_channel();
+        commands
+            .send(Command::Player(PlayerCommand::Crossfade(9)))
+            .unwrap();
+        commands
+            .send(Command::Player(PlayerCommand::Crossfade(99)))
+            .unwrap();
+        commands.send(Command::Shutdown).unwrap();
+        runtime.block_on(worker.run(receiver));
+
+        assert_eq!(
+            worker.engine_config.crossfade_secs,
+            crate::sink::MAX_CROSSFADE_SECS
+        );
+        assert!(
+            events
+                .try_iter()
+                .all(|event| !matches!(event, Event::Error(_))),
+            "updating crossfade while engine is disconnected must not toast an error"
         );
     }
 

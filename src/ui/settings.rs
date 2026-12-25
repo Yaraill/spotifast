@@ -251,7 +251,7 @@ fn slider_value_style(style: &mut egui::Style, palette: &Palette) {
     style.visuals.widgets.inactive.bg_fill = palette.surface;
     style.visuals.widgets.hovered.bg_fill = palette.surface_hover;
     style.visuals.widgets.active.bg_fill = palette.surface_active;
-    let pill = CornerRadius::same(14);
+    let pill = CornerRadius::from(palette.pill_radius(28.0));
     for widget in [
         &mut style.visuals.widgets.inactive,
         &mut style.visuals.widgets.hovered,
@@ -418,7 +418,7 @@ fn section(
                 .gamma_multiply(if palette.dark { 0.7 } else { 1.0 }),
         )
         .stroke(Stroke::new(1.0, palette.outline))
-        .corner_radius(CornerRadius::same(theme::RADIUS + 2))
+        .corner_radius(CornerRadius::same(palette.corner(theme::RADIUS + 2)))
         // Every row leaves 10 points below itself for the next one, so the
         // bottom margin is that much less than the top one (#1037).
         .inner_margin(Margin {
@@ -1020,13 +1020,21 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             filtered_row(ui, &palette, &needle, &playback, &playback_rows[4], |ui| {
                 if widgets::switch(ui, &palette, &autoplay, &mut app.settings.autoplay).changed() {
                     changed = true;
-                    playback_dirty = true;
+                    if app.settings.soloist_enabled {
+                        app.soloist_prefs_changed = Some(std::time::Instant::now());
+                    } else {
+                        playback_dirty = true;
+                    }
                 }
             });
             filtered_row(ui, &palette, &needle, &playback, &playback_rows[5], |ui| {
                 if widgets::switch(ui, &palette, &gapless, &mut app.settings.gapless).changed() {
                     changed = true;
-                    playback_dirty = true;
+                    if app.settings.soloist_enabled {
+                        app.soloist_prefs_changed = Some(std::time::Instant::now());
+                    } else {
+                        playback_dirty = true;
+                    }
                 }
             });
             filtered_row(ui, &palette, &needle, &playback, &playback_rows[16], |ui| {
@@ -1041,6 +1049,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 .changed()
                 {
                     changed = true;
+                    if app.settings.soloist_enabled {
+                        app.soloist_prefs_changed = Some(std::time::Instant::now());
+                    } else if !app.settings.gapless && app.settings.crossfade_secs > 0 {
+                        // Built-in player started with gapless off needs a
+                        // restart to keep the sink open across tracks.
+                        playback_dirty = true;
+                    }
                 }
             });
             filtered_row(ui, &palette, &needle, &playback, &playback_rows[6], |ui| {
@@ -1455,7 +1470,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                         let response = egui::ComboBox::from_id_salt("appearance_theme")
                             .selected_text(selected.as_ref())
                             .width(200.0_f32.min(ui.available_width()))
-                            .height(280.0)
+                            .height(360.0)
                             .show_ui(ui, |ui| {
                                 for choice in ThemeChoice::ALL {
                                     if ui

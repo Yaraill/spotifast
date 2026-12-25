@@ -158,6 +158,7 @@ pub enum Update {
     #[cfg(any(windows, test))]
     OutputSwitching {
         uri: Option<String>,
+        context_uri: Option<String>,
         position_ms: Option<u32>,
         was_playing: bool,
         captured_at: Instant,
@@ -1039,7 +1040,13 @@ async fn process(player: Player<'_>, mut stopped: watch::Receiver<bool>) -> Resu
                         {
                             let captured_at = Instant::now();
                             playback.freeze(port).await;
-                            notify(Update::OutputSwitching { uri: playback.uri, position_ms: playback.position_ms, was_playing: playback.playing, captured_at });
+                            notify(Update::OutputSwitching {
+                                uri: playback.uri,
+                                context_uri: playback.context_uri,
+                                position_ms: playback.position_ms,
+                                was_playing: playback.playing,
+                                captured_at,
+                            });
                             return Ok(Outcome::OutputChanged);
                         }
                     }

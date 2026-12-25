@@ -106,7 +106,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, connecting: bool) {
             Frame::new()
                 .fill(palette.panel)
                 .stroke(Stroke::new(1.0, palette.outline))
-                .corner_radius(CornerRadius::same(theme::RADIUS + 8))
+                .corner_radius(CornerRadius::same(palette.corner(theme::RADIUS + 8)))
                 .inner_margin(Margin::same(36))
                 .shadow(egui::epaint::Shadow {
                     offset: [0, 16],
@@ -375,7 +375,7 @@ fn client_id_field(app: &mut App, ui: &mut egui::Ui) {
     let mut client_id = app.settings.web_client_id.clone().unwrap_or_default();
     let response = Frame::new()
         .fill(palette.surface)
-        .corner_radius(CornerRadius::same(8))
+        .corner_radius(CornerRadius::same(palette.corner(8)))
         .inner_margin(Margin::symmetric(12, 9))
         .show(ui, |ui| {
             super::widgets::text_edit(

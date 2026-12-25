@@ -46,6 +46,15 @@ pub enum ThemeChoice {
     Light,
     #[default]
     System,
+    /// Hard-edged matte carbon studio theme with crimson signal accents
+    /// ([`crate::theme::Palette::monolith`]).
+    Monolith,
+    /// Neutral mastering-console charcoal with warm amber accents
+    /// ([`crate::theme::Palette::graphite`]).
+    Graphite,
+    /// Deep oceanic midnight slate with glacial cyan accents
+    /// ([`crate::theme::Palette::abyss`]).
+    Abyss,
     #[serde(rename = "spotifast_modern", alias = "modern")]
     SpotifastModern,
     /// Spotifast's frosted dark theme ([`crate::theme::Palette::glass`]).
@@ -459,10 +468,13 @@ impl<'de> Deserialize<'de> for LanguageChoice {
 }
 
 impl ThemeChoice {
-    pub const ALL: [ThemeChoice; 5] = [
+    pub const ALL: [ThemeChoice; 8] = [
         Self::System,
         Self::Light,
         Self::Dark,
+        Self::Monolith,
+        Self::Graphite,
+        Self::Abyss,
         Self::SpotifastModern,
         Self::Glass,
     ];
@@ -473,6 +485,9 @@ impl ThemeChoice {
             Self::Dark => pgettext(locale, "theme", "Dark"),
             Self::Light => pgettext(locale, "theme", "Light"),
             Self::System => gettext(locale, "Follow system"),
+            Self::Monolith => "Monolith".into(),
+            Self::Graphite => "Graphite".into(),
+            Self::Abyss => "Abyss".into(),
             Self::SpotifastModern => "Spotifast Modern".into(),
             Self::Glass => pgettext(locale, "theme", "Glass"),
         }
@@ -1396,6 +1411,9 @@ mod tests {
         for (json, choice) in [
             ("dark", ThemeChoice::Dark),
             ("light", ThemeChoice::Light),
+            ("monolith", ThemeChoice::Monolith),
+            ("graphite", ThemeChoice::Graphite),
+            ("abyss", ThemeChoice::Abyss),
             ("spotifast_modern", ThemeChoice::SpotifastModern),
             ("glass", ThemeChoice::Glass),
         ] {

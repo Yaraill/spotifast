@@ -259,8 +259,9 @@ sidebar is not in compact mode.
 ## Playing a song from search
 
 A song picked from the search results plays on its own, and, with Autoplay on,
-Spotify continues with songs it suggests after it, as in the Spotify apps. The other results are
-not queued after it.
+Spotify continues with songs it suggests after it, as in the Spotify apps. On
+this computer, with Repeat off, those songs are in the queue from the start.
+The other results are not queued after it.
 
 ## Opening a Spotify link
 

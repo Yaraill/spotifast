@@ -198,12 +198,20 @@ Songs started before its page has loaded, from the sidebar or Home, starts
 once its songs arrive, unless you pause, skip or choose a device first.
 When none can be loaded, Spotifast says why instead of playing.
 A song played on its own, such as one from a search or the `play-uri` and
-`play-search` commands, goes to Soloist's
-documented `play` command with that song's URI while **Autoplay** is on, so
+`play-search` commands, starts as the first of one list with the songs
+Spotify suggests after it while **Autoplay** is on and Repeat is off. The
+queue then shows them from the start, and Soloist can load the next one ahead.
+The song shows as playing at once while Spotifast looks them up. If none
+arrive within a second and a half, or Spotify refuses the list, the song goes to Soloist's
+documented `play` command with its URI, so
 Spotify loads it as a context of its own and continues with similar songs
-when it ends, as local playback does. With Shuffle Play, Spotifast turns
+when it ends. With Shuffle Play, Spotifast turns
 shuffle on first. With Autoplay off, or a song resumed partway through, the
 play keeps the Spotify playback request, and the song stops at its end.
+
+Soloist reports a short `buffering` state at every song change and seek.
+The player bar shows it as playing and loading, and pressing the button then
+pauses.
 
 Lyrics also keep their existing sources. Spotify's own lyrics are tried when
 the separate librespot session is signed in, even while Soloist plays. Soloist

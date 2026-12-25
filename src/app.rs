@@ -1,7 +1,8 @@
 //! The application: state, event handling, and the actions views ask for.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -401,6 +402,43 @@ struct SoloistResumeSnapshot {
     captured_at: Instant,
 }
 
+/// Last confirmed playing state on our own Soloist, used to detect unexpected
+/// stops at track boundaries without interfering with user pauses.
+#[derive(Clone, Debug)]
+struct SoloistPlayingSnapshot {
+    uri: String,
+    context_uri: Option<String>,
+    duration_ms: u32,
+    position_ms: u32,
+    observed_at: Instant,
+    repeat: RepeatMode,
+    /// `Some(true)` if upcoming songs are confirmed in manual/fetched queue,
+    /// `Some(false)` if the fetched queue for `uri` is confirmed empty, and
+    /// `None` when the queue was not loaded for `uri` (e.g. queue panel closed).
+    upcoming_state: Option<bool>,
+    standalone_or_list_end: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PlayStatsCacheKey {
+    date: jiff::civil::Date,
+    counted_revision: u64,
+}
+
+struct PlayStatsCache {
+    key: PlayStatsCacheKey,
+    today: (usize, u64),
+    yesterday: (usize, u64),
+    week: (usize, u64),
+}
+
+/// Plays per song in one period, for the badges drawn on every frame.
+struct PeriodCountsCache {
+    period: TopPeriod,
+    key: PlayStatsCacheKey,
+    counts: HashMap<String, usize>,
+}
+
 /// Listening time for the current track.
 ///
 /// `listened` stores completed intervals. `playing_since` starts the current
@@ -613,6 +651,18 @@ pub struct App {
     soloist_resume: Option<SoloistResumeSnapshot>,
     pub(crate) soloist_output_switch_at: Option<Instant>,
     last_soloist_choice_at: Option<Instant>,
+    /// True when the listener paused Soloist explicitly from this app.
+    soloist_user_paused: bool,
+    /// Last confirmed playing track on our own Soloist.
+    soloist_last_playing: Option<SoloistPlayingSnapshot>,
+    /// Pending confirmation of an unexpected track-boundary stop on Soloist:
+    /// `(first_observed_at, required_confirm_duration, confirm_poll_sent)`.
+    soloist_stall_check: Option<(Instant, Duration, bool)>,
+    /// Recent stall recoveries, rate-limited so errors never spin.
+    soloist_stall_recoveries: Vec<Instant>,
+    /// Explicit URI list or single track started on Soloist/remote without a
+    /// playlist or album context, so autoplay can continue when it finishes.
+    soloist_plain_list: Option<Vec<String>>,
     /// Setup was chosen in this run, not resumed from `session.json`.
     soloist_setup_chosen: bool,
     /// Setup is open for someone whose Soloist was already set up, who can
@@ -706,6 +756,10 @@ pub struct App {
     /// either side changes rather than every frame, and shared so that
     /// drawing it never copies the list.
     pub recents_view: std::sync::Arc<[crate::api::models::PlayHistory]>,
+    /// The plays that count for statistics; see [`App::counted_plays`].
+    counted_view: Vec<crate::api::models::PlayHistory>,
+    /// Rises with every rebuild of `counted_view`, for the caches made from it.
+    counted_revision: u64,
     pub recents_generation: u64,
     pub queue_tab: QueueTab,
     pub search: SearchState,
@@ -832,11 +886,30 @@ pub struct App {
     pub toasts: Vec<Toast>,
     pub actions: Vec<Action>,
     volume_before_mute: Option<u8>,
-    crossfade_base_volume: Option<u8>,
-    crossfade_track_uri: Option<String>,
-    crossfade_fade_in: bool,
-    crossfade_last_sent: Option<Instant>,
-    crossfade_last_percent: Option<u8>,
+    applied_crossfade_secs: u8,
+    applied_autoplay: bool,
+    autoplay_generation: u64,
+    /// Pending similar-tracks lookup: `(generation, seed, start_when_ready)`.
+    autoplay_pending: Option<(u64, String, bool)>,
+    /// Prefetched similar tracks ready to launch as soon as `seed` finishes.
+    autoplay_prefetch: Option<(String, Vec<String>)>,
+    /// Recently autoplayed track URIs kept to avoid repeating songs in a chain.
+    autoplay_chain_played: VecDeque<String>,
+    /// True while playback is currently riding an autoplay recommendation batch.
+    autoplay_chain_active: bool,
+    /// Re-entrancy guard while `start_autoplay_tracks` or `start_held` starts
+    /// what the similar-tracks lookup came to.
+    autoplay_starting: bool,
+    /// A song played on its own that waits, shown as playing, for the similar
+    /// songs it starts with (see `hold_lone_start`).
+    held_start: Option<HeldStart>,
+    /// Set until the list started for a held song on Soloist is answered or
+    /// the user makes a newer choice.
+    held_fallback: Option<HeldFallback>,
+    /// Plays sent through the backend that it has not answered yet.
+    plays_unanswered: u32,
+    play_stats_cache: RefCell<Option<PlayStatsCache>>,
+    period_counts_cache: RefCell<Option<PeriodCountsCache>>,
     pub stats_period: crate::history::StatsPeriod,
     pub pulse_yesterday: bool,
     /// Context and track URIs whose pending play buttons show a spinner.
@@ -1237,7 +1310,7 @@ const SOLOIST_BIND_RETRIES: [Duration; 3] = [
 const SOLOIST_STABLE: Duration = Duration::from_secs(60);
 /// How long Soloist's preferences settle before it restarts with them, so
 /// several changes in a row cost one restart.
-const SOLOIST_PREFS_SETTLE: Duration = Duration::from_millis(600);
+const SOLOIST_PREFS_SETTLE: Duration = Duration::from_millis(900);
 /// How many of Soloist's format reports to keep: it opens the next song's
 /// file before the current one ends, so they are matched by track URI.
 const SOLOIST_STREAMS_KEPT: usize = 3;
@@ -1250,12 +1323,57 @@ const LYRICS_RETRIES: [Duration; 4] = [
 ];
 /// How often a volume drag updates our own Soloist.
 const SOLOIST_VOLUME_PACE: Duration = Duration::from_millis(100);
-/// Minimum interval between automatic crossfade volume updates.
-const CROSSFADE_STEP_PACE: Duration = Duration::from_millis(80);
 /// How long to wait after a remote resume returns OK before falling back to
 /// the saved track alone when playback stays stopped (e.g. Soloist
 /// `AdvanceStuck / unplayable` on a rotated playlist such as Daylist).
-const RESUME_REMOTE_STALL_GRACE: Duration = Duration::from_millis(1_500);
+/// Lossless FLAC streams can legitimately buffer for 2-4 seconds before
+/// reporting `playing`.
+const RESUME_REMOTE_STALL_GRACE: Duration = Duration::from_millis(4_500);
+/// How long an unexpected track-end stop on Soloist must persist before
+/// Spotifast confirms it and advances or starts autoplay.
+const SOLOIST_STALL_CONFIRM: Duration = Duration::from_millis(2_500);
+/// Longer confirmation grace when Soloist has already moved to the next track
+/// at ~0 ms, so Lossless FLAC buffering is never misclassified as a stall.
+const SOLOIST_START_STALL_CONFIRM: Duration = Duration::from_millis(4_000);
+/// Minimum interval between automatic Soloist stall recoveries.
+const SOLOIST_STALL_MIN_GAP: Duration = Duration::from_secs(12);
+/// Window in which automatic Soloist stall recoveries are counted.
+const SOLOIST_STALL_WINDOW: Duration = Duration::from_secs(5 * 60);
+/// Maximum automatic Soloist stall recoveries inside `SOLOIST_STALL_WINDOW`.
+const SOLOIST_STALL_LIMIT: usize = 3;
+/// How many recently autoplayed track URIs to remember when chaining similar
+/// songs so autoplay does not loop back to tracks just heard.
+const AUTOPLAY_CHAIN_KEPT: usize = 50;
+/// How long a song played on its own waits for the similar songs that follow
+/// it before it starts without them.
+const HELD_START_WAIT: Duration = Duration::from_millis(1_500);
+
+/// See `App::hold_lone_start`.
+struct HeldStart {
+    seed: String,
+    /// The play as asked for, sent unchanged when no similar songs come.
+    request: PlayRequest,
+    /// When the wait, or the pause that suspended it, began.
+    at: Instant,
+    paused: bool,
+    /// Whether something was playing or starting when the song was chosen,
+    /// which a pause then has to silence.
+    interrupts: bool,
+}
+
+/// What to do if Spotify refuses the list a held song was started with on
+/// Soloist (see `start_held`): play the song alone, which does not go through
+/// the Web API.
+struct HeldFallback {
+    seed: String,
+    /// The song as it was asked for.
+    alone: PlayRequest,
+    /// The songs similar to it, for when it ends.
+    similar: Vec<String>,
+    /// Plays sent before the list and not answered yet. Answers name no play,
+    /// but come in the order the plays were sent.
+    earlier: u32,
+}
 
 #[derive(Clone, Debug)]
 enum ResumeLoadKind {
@@ -1463,6 +1581,9 @@ impl App {
             .fixed_palette()
             .unwrap_or_else(|| match settings.theme {
                 ThemeChoice::Light => Palette::light(),
+                ThemeChoice::Monolith => Palette::monolith(),
+                ThemeChoice::Graphite => Palette::graphite(),
+                ThemeChoice::Abyss => Palette::abyss(),
                 ThemeChoice::SpotifastModern => {
                     Palette::spotifast_modern_at(theme::glass::strength(settings.glass_strength))
                 }
@@ -1471,6 +1592,8 @@ impl App {
                 }
                 ThemeChoice::Dark | ThemeChoice::System => Palette::dark(),
             });
+        let initial_crossfade = settings.crossfade_secs.min(12);
+        let initial_autoplay = settings.autoplay;
         let mut app = Self {
             custom_themes: theme::Catalog::default(),
             storage_usage: crate::storage::Usage::default(),
@@ -1554,6 +1677,11 @@ impl App {
             soloist_resume: None,
             soloist_output_switch_at: None,
             last_soloist_choice_at: None,
+            soloist_user_paused: false,
+            soloist_last_playing: None,
+            soloist_stall_check: None,
+            soloist_stall_recoveries: Vec::new(),
+            soloist_plain_list: None,
             soloist_setup_chosen: false,
             soloist_setup_optional: false,
             local: LocalState::default(),
@@ -1617,6 +1745,8 @@ impl App {
             last_manual_seek_at: None,
             recents: crate::model::CursorList::default(),
             recents_view: std::sync::Arc::from([]),
+            counted_view: Vec::new(),
+            counted_revision: 0,
             recents_generation: 0,
             queue_tab: session
                 .queue_tab
@@ -1695,11 +1825,19 @@ impl App {
             toasts: Vec::new(),
             actions: Vec::new(),
             volume_before_mute: None,
-            crossfade_base_volume: None,
-            crossfade_track_uri: None,
-            crossfade_fade_in: false,
-            crossfade_last_sent: None,
-            crossfade_last_percent: None,
+            applied_crossfade_secs: initial_crossfade,
+            applied_autoplay: initial_autoplay,
+            autoplay_generation: 0,
+            autoplay_pending: None,
+            autoplay_prefetch: None,
+            autoplay_chain_played: VecDeque::new(),
+            autoplay_chain_active: false,
+            autoplay_starting: false,
+            held_start: None,
+            held_fallback: None,
+            plays_unanswered: 0,
+            play_stats_cache: RefCell::new(None),
+            period_counts_cache: RefCell::new(None),
             stats_period: crate::history::StatsPeriod::default(),
             pulse_yesterday: false,
             pending_play_keys: Vec::new(),
@@ -2356,6 +2494,9 @@ impl App {
         crate::soloist::quality::Prefs {
             quality: self.settings.soloist_quality,
             normalize: self.settings.soloist_normalize,
+            crossfade_secs: self.settings.crossfade_secs.min(12),
+            gapless: self.settings.gapless,
+            autoplay: self.settings.autoplay,
         }
     }
 
@@ -2605,6 +2746,7 @@ impl App {
     fn intent_held(&self, intent: &TrackIntent) -> bool {
         intent.at.elapsed() < PLAYBACK_HOLD
             || self.queued_play.is_some()
+            || self.held_start.is_some()
             || (matches!(intent.confirmation, TrackConfirmation::Local)
                 && self.local.loading
                 && self.local.loading_uri.as_deref() == Some(intent.uri.as_str()))
@@ -2733,11 +2875,12 @@ impl App {
         let mut now = self.cached_track_preview(&intent.uri, intent.position_ms)?;
         let actual = self.now_playing_live();
         now.local = matches!(intent.confirmation, TrackConfirmation::Local);
-        now.playing = match self.optimistic_playing {
-            Some((playing, at)) if at.elapsed() < PLAYBACK_HOLD => playing,
+        now.playing = match (&self.held_start, self.optimistic_playing) {
+            (Some(held), _) => !held.paused,
+            (None, Some((playing, at))) if at.elapsed() < PLAYBACK_HOLD => playing,
             _ => self.queued_play.is_some() || actual.as_ref().is_some_and(|now| now.playing),
         };
-        now.loading = true;
+        now.loading = self.held_start.as_ref().is_none_or(|held| !held.paused);
         now.resuming = false;
         if let Some(actual) = actual {
             now.device_name = actual.device_name;
@@ -2813,9 +2956,7 @@ impl App {
                 loading: self.local.loading,
                 shuffle: self.shuffle_wanted,
                 repeat: self.local.repeat,
-                volume_percent: self
-                    .crossfade_base_volume
-                    .unwrap_or_else(|| volume_to_percent(self.local.volume)),
+                volume_percent: volume_to_percent(self.local.volume),
                 can_control: true,
                 can_set_volume: true,
                 is_episode: track.is_episode,
@@ -2837,9 +2978,14 @@ impl App {
         }
         let item = remote.state.item.as_ref()?;
         let device = remote.state.device.as_ref();
+        let own_soloist = self.soloist_device_id.is_some()
+            && self.soloist_device_id.as_deref() == device.and_then(|d| d.id.as_deref());
+        // Soloist buffers for a moment at every song change and seek. That is
+        // a song about to be heard, not a paused one.
+        let buffering = own_soloist && remote.state.buffering;
         let playing = match self.optimistic_playing {
             Some((playing, at)) if at.elapsed() < PLAYBACK_HOLD => playing,
-            _ => remote.state.is_playing,
+            _ => remote.state.is_playing || buffering,
         };
         let position = match self.pending_remote_position {
             Some((position, at)) if at.elapsed() < OPTIMISTIC_HOLD => position,
@@ -2863,8 +3009,6 @@ impl App {
             .map_or((playing, position), |snapshot| {
                 (snapshot.was_playing, snapshot.position_ms)
             });
-        let own_soloist = self.soloist_device_id.is_some()
-            && self.soloist_device_id.as_deref() == device.and_then(|d| d.id.as_deref());
         let volume = if self.has_soloist_output_volume() && own_soloist {
             self.backend.soloist_output_volume.percent()
         } else if let Some(percent) = self.soloist_route_volume().filter(|_| own_soloist) {
@@ -2921,7 +3065,7 @@ impl App {
             duration_ms: item.duration_ms(),
             position_ms: position,
             playing,
-            loading: false,
+            loading: buffering && playing,
             shuffle: self.shuffle_wanted,
             repeat: RepeatMode::from_api(&remote.state.repeat_state),
             volume_percent: volume,
@@ -3670,6 +3814,11 @@ impl App {
                     context_uri,
                     result,
                 } => self.on_smart_shuffle(generation, context_uri, result),
+                Event::AutoplayTracks {
+                    generation,
+                    seed,
+                    result,
+                } => self.on_autoplay_tracks(generation, seed, result),
                 Event::Prerelease {
                     uri,
                     generation,
@@ -3802,13 +3951,22 @@ impl App {
         use crate::soloist::{Status, Update};
         match update {
             #[cfg(any(windows, test))]
-            Update::OutputSwitching { uri, position_ms, was_playing, captured_at } => {
+            Update::OutputSwitching {
+                uri,
+                context_uri,
+                position_ms,
+                was_playing,
+                captured_at,
+            } => {
                 self.soloist_output_switch_at = Some(captured_at);
+                self.soloist_stall_check = None;
+                self.soloist_last_playing = None;
                 if self.targets_own_soloist() && self.last_soloist_choice_at.is_none_or(|at| at < captured_at) {
                     let shown = self.now_playing_live();
                     let matches = shown.as_ref().filter(|now| uri.as_ref().is_none_or(|uri| uri == &now.uri));
                     self.soloist_resume = Some(SoloistResumeSnapshot {
-                        context_uri: matches.and_then(|_| self.playing_context_uri()),
+                        context_uri: context_uri
+                            .or_else(|| matches.and_then(|_| self.playing_context_uri())),
                         position_ms: position_ms.or_else(|| matches.map(|now| now.position_ms)).unwrap_or_default(),
                         uri: uri.or_else(|| matches.map(|now| now.uri.clone())),
                         was_playing,
@@ -4120,6 +4278,7 @@ impl App {
                         snapshot.position_ms,
                         snapshot.context_uri,
                     ));
+                    self.plays_unanswered += 1;
                 }
                 self.backend.api(ApiRequest::Remote {
                     action,
@@ -4179,6 +4338,16 @@ impl App {
                 self.devices_refresh_background = false;
                 self.soloist_resume = None;
                 self.soloist_output_switch_at = None;
+                self.soloist_user_paused = false;
+                self.soloist_last_playing = None;
+                self.soloist_stall_check = None;
+                self.soloist_stall_recoveries.clear();
+                self.soloist_plain_list = None;
+                self.autoplay_pending = None;
+                self.autoplay_prefetch = None;
+                self.autoplay_chain_played.clear();
+                self.autoplay_chain_active = false;
+                self.autoplay_starting = false;
                 self.soloist_give_up();
                 if matches!(self.dialog, Some(Dialog::PersonalAppIntro)) {
                     self.dialog = None;
@@ -4501,6 +4670,9 @@ impl App {
     fn reset_data(&mut self) {
         // A held Liked Songs play belongs to the signed-out account.
         self.liked_play_wait = None;
+        self.cancel_held_start();
+        // Commands still on their way are dropped without an answer.
+        self.plays_unanswered = 0;
         self.pending_remote_volume = None;
         self.settled_remote_volume = None;
         self.pending_home_radio_play = None;
@@ -4543,6 +4715,11 @@ impl App {
             new_release_tracks_generation: self.home.new_release_tracks_generation,
             ..HomeData::default()
         };
+        // Spotify's history belongs to the account too. A page still on its
+        // way is not taken into the next one's.
+        self.recents.reset();
+        self.recents_generation = self.recents_generation.wrapping_add(1);
+        self.rebuild_recents();
         self.playlist_pages.clear();
         self.album_pages.clear();
         self.hidden_songs.clear();
@@ -4677,19 +4854,22 @@ impl App {
             // Accept shuffle changes made by another client.
             self.shuffle_wanted = state.shuffle;
         }
-        if state.playback != self.local.playback {
-            self.optimistic_playing = None;
-            if matches!(state.playback, Playback::Playing | Playback::Loading) {
+        // What still plays while a chosen song is held says nothing about it.
+        if self.held_start.is_none() {
+            if state.playback != self.local.playback {
+                self.optimistic_playing = None;
+                if matches!(state.playback, Playback::Playing | Playback::Loading) {
+                    self.clear_play_pending();
+                }
+            }
+            if state.track != self.local.track {
                 self.clear_play_pending();
             }
+            self.reconcile_local_track_intent(
+                track_changed,
+                state.track.as_ref().map(|track| track.uri.as_str()),
+            );
         }
-        if state.track != self.local.track {
-            self.clear_play_pending();
-        }
-        self.reconcile_local_track_intent(
-            track_changed,
-            state.track.as_ref().map(|track| track.uri.as_str()),
-        );
         let held_volume = self.held_local_volume(state.volume);
         if held_volume.is_none() && state.volume != self.settings.volume {
             self.settings.volume = state.volume;
@@ -4744,12 +4924,7 @@ impl App {
         ) {
             log::info!("the list ended; playing what Spotify follows {seed} with");
             self.local_list = None;
-            self.backend.player(PlayerCommand::Load(LoadSpec {
-                context_uri: Some(seed),
-                play: true,
-                autoplay: true,
-                ..LoadSpec::default()
-            }));
+            self.trigger_autoplay_from(&seed);
         }
         // Another device may have taken over while the last poll still
         // names this one.
@@ -5237,6 +5412,16 @@ impl App {
             // queue column is open; a track change must refresh them.
             self.request_lyrics();
         }
+        if self.autoplay_chain_active && now.uri.starts_with("spotify:track:") {
+            self.remember_autoplay_played(&now.uri);
+        }
+        if self.settings.autoplay
+            && now.repeat == RepeatMode::Off
+            && now.uri.starts_with("spotify:track:")
+            && self.is_at_standalone_or_list_end(&now.uri, self.playing_context_uri().as_deref())
+        {
+            self.maybe_prefetch_autoplay(&now.uri);
+        }
     }
 
     /// Asks what friends last played, unless an answer is on the way. The
@@ -5356,6 +5541,21 @@ impl App {
         self.retry_soloist_bind_when_due(ctx);
         self.apply_soloist_prefs_when_due(ctx);
         self.tick_crossfade(ctx);
+        self.settle_held_start();
+        if let Some(held) = self.held_start.as_ref().filter(|held| !held.paused) {
+            ctx.request_repaint_after(HELD_START_WAIT.saturating_sub(held.at.elapsed()));
+        }
+        if let Some((at, confirm, poll_sent)) = &mut self.soloist_stall_check {
+            let elapsed = at.elapsed();
+            if elapsed >= *confirm {
+                if !*poll_sent && !self.remote_poll_pending {
+                    *poll_sent = true;
+                    self.poll_remote(false);
+                }
+            } else {
+                ctx.request_repaint_after(*confirm - elapsed);
+            }
+        }
         if let Some(ok_at) = self
             .resume_load
             .as_ref()
@@ -6501,9 +6701,12 @@ impl App {
             };
         }
         match self.settings.theme {
-            ThemeChoice::Dark | ThemeChoice::SpotifastModern | ThemeChoice::Glass => {
-                egui::ThemePreference::Dark
-            }
+            ThemeChoice::Dark
+            | ThemeChoice::Monolith
+            | ThemeChoice::Graphite
+            | ThemeChoice::Abyss
+            | ThemeChoice::SpotifastModern
+            | ThemeChoice::Glass => egui::ThemePreference::Dark,
             ThemeChoice::Light => egui::ThemePreference::Light,
             ThemeChoice::System => egui::ThemePreference::System,
         }
@@ -6528,15 +6731,24 @@ impl App {
             }
         }
         let dark = ctx.theme() == egui::Theme::Dark;
-        let palette = self.custom_palette(dark).unwrap_or_else(|| {
-            if self.settings.theme == ThemeChoice::SpotifastModern {
+        let palette = self.custom_palette(dark).unwrap_or_else(|| match self.settings.theme {
+            ThemeChoice::Monolith => Palette::monolith(),
+            ThemeChoice::Graphite => Palette::graphite(),
+            ThemeChoice::Abyss => Palette::abyss(),
+            ThemeChoice::SpotifastModern => {
                 Palette::spotifast_modern_at(theme::glass::strength(self.settings.glass_strength))
-            } else if self.settings.theme == ThemeChoice::Glass {
+            }
+            ThemeChoice::Glass => {
                 Palette::glass_at(theme::glass::strength(self.settings.glass_strength))
-            } else if dark {
-                Palette::dark()
-            } else {
-                Palette::light()
+            }
+            ThemeChoice::Light => Palette::light(),
+            ThemeChoice::Dark => Palette::dark(),
+            ThemeChoice::System => {
+                if dark {
+                    Palette::dark()
+                } else {
+                    Palette::light()
+                }
             }
         });
         if self.applied_dark != Some(dark) || self.palette != palette {
@@ -7275,13 +7487,13 @@ impl App {
 
     /// Fills the Home shelves Spotify has not answered for yet.
     fn restore_home(&mut self, cached: HomeSnapshot) {
-        self.refresh_local_top_songs();
-        let home = &mut self.home;
         if let Some(recent) = cached.recently_played
-            && home.recently_played.get().is_none()
+            && self.home.recently_played.get().is_none()
         {
-            home.recently_played = Loadable::Loaded(recent);
+            self.home.recently_played = Loadable::Loaded(recent);
         }
+        self.rebuild_counted_plays();
+        let home = &mut self.home;
         if let Some(artists) = cached.top_artists
             && home.top_artists.get().is_none()
         {
@@ -7676,44 +7888,95 @@ impl App {
         }
     }
 
-    /// Plays counted for `uri` across Spotifast's local history and Spotify's merged recent plays.
-    pub(crate) fn track_play_count(&self, uri: &str) -> usize {
-        if uri.is_empty() {
-            return 0;
-        }
-        let merged = self
-            .recents_view
-            .iter()
-            .filter(|play| play.track.uri == uri)
-            .count();
-        merged.max(self.plays.play_count(uri))
+    /// Every play that counts for statistics, newest first: those made here,
+    /// and those Spotify reports from elsewhere unless the song was skipped.
+    /// The Recents tab lists the skipped ones too, from `recents_view`.
+    pub(crate) fn counted_plays(&self) -> &[crate::api::models::PlayHistory] {
+        &self.counted_view
     }
 
-    fn pick_play_stats(local: (usize, u64), merged: (usize, u64)) -> (usize, u64) {
-        if merged.0 >= local.0 { merged } else { local }
+    /// Plays counted for `uri`, over the whole history.
+    pub(crate) fn track_play_count(&self, uri: &str) -> usize {
+        self.period_play_count(uri, TopPeriod::LongTerm, jiff::Zoned::now().date())
+    }
+
+    /// Plays counted for `uri` in `period`. Counted once for a period, day
+    /// and state of the history: song rows ask on every frame.
+    fn period_play_count(&self, uri: &str, period: TopPeriod, today: jiff::civil::Date) -> usize {
+        let key = PlayStatsCacheKey {
+            date: today,
+            counted_revision: self.counted_revision,
+        };
+        let mut cache = self.period_counts_cache.borrow_mut();
+        if !cache
+            .as_ref()
+            .is_some_and(|cache| cache.period == period && cache.key == key)
+        {
+            let counts = match Self::top_period_bounds(period, today) {
+                Some((start, end)) => {
+                    crate::history::top_track_counts_in(&self.counted_view, start, end)
+                }
+                None => {
+                    let mut counts = HashMap::new();
+                    for play in &self.counted_view {
+                        if !play.track.uri.is_empty() {
+                            *counts.entry(play.track.uri.clone()).or_insert(0) += 1;
+                        }
+                    }
+                    counts
+                }
+            };
+            *cache = Some(PeriodCountsCache {
+                period,
+                key,
+                counts,
+            });
+        }
+        cache
+            .as_ref()
+            .and_then(|cache| cache.counts.get(uri))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn cached_play_stats(&self, date: jiff::civil::Date) -> ((usize, u64), (usize, u64), (usize, u64)) {
+        let key = PlayStatsCacheKey {
+            date,
+            counted_revision: self.counted_revision,
+        };
+        if let Some(cache) = self.play_stats_cache.borrow().as_ref()
+            && cache.key == key
+        {
+            return (cache.today, cache.yesterday, cache.week);
+        }
+        let plays = self.counted_plays();
+        let yesterday_date = date.yesterday().unwrap_or(date);
+        let start = crate::history::week_start_monday(date);
+        let today = crate::history::stats_for_date_in(plays, date);
+        let yesterday = crate::history::stats_for_date_in(plays, yesterday_date);
+        let week = crate::history::stats_for_range_in(plays, start, date);
+        *self.play_stats_cache.borrow_mut() = Some(PlayStatsCache {
+            key,
+            today,
+            yesterday,
+            week,
+        });
+        (today, yesterday, week)
     }
 
     /// Plays and total track duration listened on local `date` across Spotifast and merged history.
     pub(crate) fn today_play_stats(&self, date: jiff::civil::Date) -> (usize, u64) {
-        Self::pick_play_stats(
-            self.plays.stats_for_date(date),
-            crate::history::stats_for_date_in(&self.recents_view, date),
-        )
+        self.cached_play_stats(date).0
     }
 
     /// Plays and total track duration listened on the day before local `date`.
     pub(crate) fn yesterday_play_stats(&self, date: jiff::civil::Date) -> (usize, u64) {
-        let yesterday = date.yesterday().unwrap_or(date);
-        self.today_play_stats(yesterday)
+        self.cached_play_stats(date).1
     }
 
     /// Plays and total track duration listened since Monday 00:00 of `date`'s local week.
     pub(crate) fn week_play_stats(&self, date: jiff::civil::Date) -> (usize, u64) {
-        let start = crate::history::week_start_monday(date);
-        Self::pick_play_stats(
-            self.plays.stats_for_week(date),
-            crate::history::stats_for_range_in(&self.recents_view, start, date),
-        )
+        self.cached_play_stats(date).2
     }
 
     /// Pushes a What's New activity event (avoiding duplicate IDs) and keeps the feed bounded.
@@ -8130,42 +8393,36 @@ impl App {
         }
     }
 
+    /// The days a top list covers, today included, or `None` for all of them.
+    /// Spotify's own periods are roughly four weeks and six months.
+    fn top_period_bounds(
+        period: TopPeriod,
+        today: jiff::civil::Date,
+    ) -> Option<(jiff::civil::Date, jiff::civil::Date)> {
+        let since = |span: jiff::Span| (today.saturating_sub(span), today);
+        match period {
+            TopPeriod::ShortTerm => Some(since(jiff::Span::new().days(27))),
+            TopPeriod::MediumTerm => Some(since(jiff::Span::new().months(6))),
+            TopPeriod::LongTerm => None,
+            _ => Some(Self::local_period_bounds(period, today)),
+        }
+    }
+
     pub(crate) fn local_top_tracks(
         &self,
         period: TopPeriod,
         today: jiff::civil::Date,
     ) -> Vec<Track> {
         let (start, end) = Self::local_period_bounds(period, today);
-        if self.recents_view.is_empty() && !self.plays.plays().is_empty() {
-            let merged = crate::history::merged(self.plays.plays(), &[]);
-            crate::history::top_tracks_in(&merged, start, end, 100)
-        } else {
-            crate::history::top_tracks_in(&self.recents_view, start, end, 100)
-        }
+        crate::history::top_tracks_in(self.counted_plays(), start, end, 100)
     }
 
-    /// Play count shown on top song rows: period-specific for local periods
-    /// (`Today`, `Yesterday`, `LastWeek`), otherwise all-time local+merged count.
+    /// Play count shown on top song rows, over the period the list ranks.
     pub(crate) fn top_track_play_count(&self, uri: &str) -> usize {
-        if uri.is_empty() {
-            return 0;
+        match self.home.top_period {
+            TopPeriod::LongTerm => self.track_play_count(uri),
+            period => self.period_play_count(uri, period, jiff::Zoned::now().date()),
         }
-        if self.home.top_period.is_local() {
-            let today = jiff::Zoned::now().date();
-            let (start, end) = Self::local_period_bounds(self.home.top_period, today);
-            if self.recents_view.is_empty() && !self.plays.plays().is_empty() {
-                let merged = crate::history::merged(self.plays.plays(), &[]);
-                return crate::history::top_track_counts_in(&merged, start, end)
-                    .get(uri)
-                    .copied()
-                    .unwrap_or(0);
-            }
-            return crate::history::top_track_counts_in(&self.recents_view, start, end)
-                .get(uri)
-                .copied()
-                .unwrap_or(0);
-        }
-        self.track_play_count(uri)
     }
 
     fn refresh_local_top_songs(&mut self) {
@@ -8799,6 +9056,7 @@ impl App {
     /// rows as a fresh list instead used to take seconds, threw the
     /// context away, and left Spotify's copy of the queue to reappear.
     fn play_queue_item(&mut self, index: usize, uri: String) {
+        self.cancel_held_start();
         self.resume_load = None;
         if self.resume_only() {
             // Nothing is playing anywhere, so there is no live queue to
@@ -9942,7 +10200,11 @@ impl App {
                                 .as_ref()
                                 .map(|item| item.uri().to_string())
                         });
-                        self.reconcile_remote_track_intent(seq, uri.as_deref());
+                        // What still plays while a chosen song is held says
+                        // nothing about it.
+                        if self.held_start.is_none() {
+                            self.reconcile_remote_track_intent(seq, uri.as_deref());
+                        }
                         if let Some(remote) = &self.remote
                             && let Some(device) = &remote.state.device
                             && device.id.is_some()
@@ -9952,11 +10214,12 @@ impl App {
                             known.is_active = true;
                             known.volume_percent = device.volume_percent;
                         }
+                        // A buffering player is not paused yet either.
                         if let Some((wanted, _)) = self.optimistic_playing
-                            && self
-                                .remote
-                                .as_ref()
-                                .is_some_and(|remote| remote.state.is_playing == wanted)
+                            && self.held_start.is_none()
+                            && self.remote.as_ref().is_some_and(|remote| {
+                                remote.state.is_playing == wanted && !remote.state.buffering
+                            })
                         {
                             self.optimistic_playing = None;
                         }
@@ -9964,8 +10227,12 @@ impl App {
                             self.on_now_playing_changed();
                         }
                         self.check_stalled_remote_resume();
+                        self.observe_soloist_playback();
                     }
-                    Err(error) => log::debug!("playback state unavailable: {error}"),
+                    Err(error) => {
+                        self.soloist_stall_check = None;
+                        log::debug!("playback state unavailable: {error}");
+                    }
                 }
             }
             ApiResponse::Queue { seq, mut result } => {
@@ -10031,6 +10298,9 @@ impl App {
                     let changed = items.is_ok();
                     self.home.refresh_failed |= !changed;
                     self.home.recently_played.refresh(items);
+                    if changed {
+                        self.rebuild_counted_plays();
+                    }
                     self.home_answered(changed);
                 }
                 RecentsFor::Panel => {
@@ -11455,6 +11725,9 @@ impl App {
                 if matches!(action, RemoteAction::Play | RemoteAction::Pause) {
                     self.clear_play_pending();
                 }
+                let held_fallback = (action == RemoteAction::Play)
+                    .then(|| self.take_answered_fallback())
+                    .flatten();
                 match result {
                     Ok(()) => {
                         self.remote_recheck_at = Some(Instant::now() + REMOTE_RECHECK);
@@ -11476,6 +11749,14 @@ impl App {
                     Err(error) => {
                         self.optimistic_playing = None;
                         self.pending_remote_position = None;
+                        if let Some(fallback) = held_fallback
+                            && self.targets_own_soloist()
+                        {
+                            log::info!("could not start the song with similar songs: {error}");
+                            self.start_held_alone(fallback);
+                            self.poll_remote_soon();
+                            return;
+                        }
                         if action == RemoteAction::Play
                             && let Some(resume) = self.resume_load.take()
                         {
@@ -12021,6 +12302,27 @@ impl App {
             ));
             return;
         }
+        if matches!(
+            action,
+            RemoteAction::Play | RemoteAction::Pause | RemoteAction::Next | RemoteAction::Previous
+        ) {
+            self.held_fallback = None;
+        }
+        if action == RemoteAction::Play {
+            self.plays_unanswered += 1;
+        }
+        match action {
+            RemoteAction::Pause => {
+                self.soloist_user_paused = true;
+                self.soloist_stall_check = None;
+                self.soloist_last_playing = None;
+            }
+            RemoteAction::Play | RemoteAction::Next | RemoteAction::Previous | RemoteAction::Seek => {
+                self.soloist_user_paused = false;
+                self.soloist_stall_check = None;
+            }
+            _ => {}
+        }
         self.backend.api(ApiRequest::Remote {
             action,
             device_id,
@@ -12086,10 +12388,32 @@ impl App {
         }
     }
 
-    /// Merges local and Spotify history for the Recent tab.
+    /// Merges local and Spotify history for the Recent tab and statistics.
     fn rebuild_recents(&mut self) {
         self.recents_view = crate::history::merged(self.plays.plays(), &self.recents.items).into();
+        self.rebuild_counted_plays();
+    }
+
+    /// Takes the plays that count from local and Spotify history. Until the
+    /// Recents tab or the statistics page has read Spotify's, Home's copy of
+    /// its newest page stands in, so opening them does not change the numbers.
+    fn rebuild_counted_plays(&mut self) {
+        let remote = if self.recents.items.is_empty() {
+            self.home.recently_played.get().map_or(&[][..], Vec::as_slice)
+        } else {
+            &self.recents.items
+        };
+        self.counted_view = crate::history::counted(self.plays.plays(), remote);
+        self.counted_revision = self.counted_revision.wrapping_add(1);
         self.refresh_local_top_songs();
+    }
+
+    /// Stands `plays` in for the counted history, for tests that need more
+    /// plays than Spotify reports at once.
+    #[cfg(test)]
+    pub(crate) fn set_counted_plays(&mut self, plays: Vec<crate::api::models::PlayHistory>) {
+        self.counted_view = plays;
+        self.counted_revision = self.counted_revision.wrapping_add(1);
     }
 
     /// Adds a page of play history to the Recents tab.
@@ -12555,7 +12879,8 @@ impl App {
     }
 
     fn reweave_playing_for_smart_shuffle(&mut self) {
-        if !self.can_smart_shuffle() {
+        // A held song is not in the list that still plays.
+        if !self.can_smart_shuffle() || self.held_start.is_some() {
             return;
         }
         let Some(now) = self.now_playing() else {
@@ -12721,8 +13046,267 @@ impl App {
         }
     }
 
+    /// The song of a play that asks for one song alone, from its start: a list
+    /// of one, or a track as its own context. Soloist's `single_song` sees the
+    /// same plays that way.
+    fn lone_track(request: &PlayRequest) -> Option<&str> {
+        let uri = match (request.uris.as_slice(), request.context_uri.as_deref()) {
+            ([uri], None) => uri.as_str(),
+            ([], Some(context)) => context,
+            _ => return None,
+        };
+        let id = uri.strip_prefix("spotify:track:")?;
+        (!id.is_empty()
+            && !id.contains(':')
+            && request.position_ms == 0
+            && request
+                .offset_uri
+                .as_deref()
+                .is_none_or(|offset| offset == uri)
+            && request.offset_position.is_none_or(|position| position == 0))
+        .then_some(uri)
+    }
+
+    /// `seed` and the songs similar to it as one list, `seed` first and every
+    /// song once, within what one Web API play takes.
+    fn list_from_seed(seed: &str, tracks: Vec<String>) -> Vec<String> {
+        let mut seen = HashSet::new();
+        std::iter::once(seed.to_owned())
+            .chain(tracks)
+            .filter(|uri| seen.insert(uri.clone()))
+            .take(MAX_PLAYED_URIS)
+            .collect()
+    }
+
+    /// Whether similar songs may follow what plays: Autoplay on, Repeat Off.
+    fn autoplay_follows(&self) -> bool {
+        self.settings.autoplay
+            && match self.target() {
+                Target::Local => self.local_repeat() == RepeatMode::Off,
+                Target::Remote(_) => self
+                    .now_playing_live()
+                    .is_none_or(|now| now.repeat == RepeatMode::Off),
+            }
+    }
+
+    /// Whether playback commands go to a device other than this computer's
+    /// players, rather than to one of them or to one that is still coming.
+    fn targets_elsewhere(&self) -> bool {
+        match self.target() {
+            Target::Local => false,
+            Target::Remote(None) => self.remote_elsewhere().is_some(),
+            Target::Remote(Some(_)) => !self.targets_own_soloist() && !self.soloist_waiting(),
+        }
+    }
+
+    /// Whether the playback target reports sound, or sound about to come.
+    fn sounding(&self) -> bool {
+        match self.target() {
+            Target::Local => matches!(
+                self.local.playback,
+                Playback::Playing | Playback::Loading
+            ),
+            Target::Remote(_) => self
+                .remote_fresh()
+                .is_some_and(|remote| remote.state.is_playing || remote.state.buffering),
+        }
+    }
+
+    /// With Autoplay on, a song played on its own starts as the first of one
+    /// list with the songs similar to it, so the queue shows them, the player
+    /// can load the next one ahead, and Previous returns to the song. The song
+    /// shows as playing at once and waits here for them, `HELD_START_WAIT` at
+    /// most. Only this computer's players get the list. Returns whether the
+    /// play was taken; it may have started already.
+    fn hold_lone_start(&mut self, request: &PlayRequest, interrupts: bool) -> bool {
+        if self.autoplay_starting || self.smart_playing || !self.autoplay_follows() {
+            return false;
+        }
+        let ready = match self.target() {
+            Target::Local => self.local.connected,
+            Target::Remote(_) => self.targets_own_soloist() && !self.soloist_waiting(),
+        };
+        let Some(seed) = Self::lone_track(request).filter(|_| ready).map(str::to_owned) else {
+            return false;
+        };
+        self.queued_play = None;
+        self.optimistic_playing = Some((true, Instant::now()));
+        self.held_start = Some(HeldStart {
+            seed: seed.clone(),
+            request: request.clone(),
+            at: Instant::now(),
+            paused: false,
+            interrupts,
+        });
+        // A lookup already on its way answers this play, not the end of an
+        // earlier one.
+        if let Some((_, pending, play_now)) = &mut self.autoplay_pending
+            && *pending == seed
+        {
+            *play_now = false;
+        }
+        self.maybe_prefetch_autoplay(&seed);
+        self.settle_held_start();
+        true
+    }
+
+    /// Starts the held song once its similar songs are here, or alone once
+    /// they are not coming, are late or are no longer wanted.
+    fn settle_held_start(&mut self) {
+        let Some(held) = &self.held_start else {
+            return;
+        };
+        // Playback moved to another device, or was started again from one
+        // after the pause here had time to land: that is the newer choice.
+        if self.targets_elsewhere()
+            || (held.paused && held.at.elapsed() >= PLAYBACK_HOLD && self.sounding())
+        {
+            self.cancel_held_start();
+            return;
+        }
+        if held.paused {
+            return;
+        }
+        let found = self
+            .autoplay_prefetch
+            .as_ref()
+            .is_some_and(|(seed, tracks)| *seed == held.seed && !tracks.is_empty());
+        let coming = held.at.elapsed() < HELD_START_WAIT
+            && self
+                .autoplay_pending
+                .as_ref()
+                .is_some_and(|(_, seed, _)| *seed == held.seed);
+        if !self.autoplay_follows() {
+            self.start_held(Vec::new());
+        } else if found {
+            let (_, tracks) = self.autoplay_prefetch.take().expect("checked above");
+            self.start_held(tracks);
+        } else if !coming {
+            self.start_held(Vec::new());
+        }
+    }
+
+    /// Starts the held song, followed by `tracks` when there are any.
+    fn start_held(&mut self, tracks: Vec<String>) {
+        let Some(held) = self.held_start.take() else {
+            return;
+        };
+        let mut request = held.request;
+        let mut fallback = None;
+        if !tracks.is_empty() {
+            self.remember_autoplay_played(&held.seed);
+            self.autoplay_chain_active = true;
+            if self.targets_own_soloist() {
+                fallback = Some(HeldFallback {
+                    seed: held.seed.clone(),
+                    alone: request.clone(),
+                    similar: tracks.clone(),
+                    earlier: self.plays_unanswered,
+                });
+            }
+            let position_ms = request.position_ms;
+            request = PlayRequest::tracks(Self::list_from_seed(&held.seed, tracks))
+                .starting_at_index(0);
+            request.position_ms = position_ms;
+        }
+        // The song still comes from where it was chosen.
+        let from = self.assumed_context.take().map(|assumed| assumed.uri);
+        self.autoplay_starting = true;
+        self.start_play(request, false);
+        self.autoplay_starting = false;
+        if let (Some(from), Some(assumed)) = (from, &mut self.assumed_context) {
+            assumed.uri = from;
+        }
+        if self.queued_play.is_none() {
+            self.held_fallback = fallback;
+        }
+        self.queue_recheck_at = Some(Instant::now() + QUEUE_RECHECK);
+    }
+
+    /// Notes the answer to the oldest play sent. Returns the fallback if that
+    /// play was the list it belongs to.
+    fn take_answered_fallback(&mut self) -> Option<HeldFallback> {
+        self.plays_unanswered = self.plays_unanswered.saturating_sub(1);
+        let fallback = self.held_fallback.as_mut()?;
+        if fallback.earlier > 0 {
+            fallback.earlier -= 1;
+            return None;
+        }
+        self.held_fallback.take()
+    }
+
+    /// Starts a held song on its own after its list was refused.
+    fn start_held_alone(&mut self, fallback: HeldFallback) {
+        self.autoplay_chain_active = false;
+        self.autoplay_prefetch = Some((fallback.seed.clone(), fallback.similar));
+        self.held_start = Some(HeldStart {
+            seed: fallback.seed,
+            request: fallback.alone,
+            at: Instant::now(),
+            paused: false,
+            interrupts: true,
+        });
+        self.start_held(Vec::new());
+    }
+
+    /// Gives up a held song for a newer choice, and shows what really plays.
+    fn cancel_held_start(&mut self) {
+        self.held_fallback = None;
+        if self.held_start.take().is_none() {
+            return;
+        }
+        self.intent_track = None;
+        self.optimistic_playing = None;
+        self.assumed_context = None;
+        self.clear_play_pending();
+    }
+
+    /// Play and pause for a held song: a pause keeps it waiting, shown paused,
+    /// and silences what still plays; the next press starts it. Returns whether
+    /// a song was held.
+    fn toggle_held_start(&mut self) -> bool {
+        if self.targets_elsewhere() {
+            self.cancel_held_start();
+        }
+        let sounding = self.sounding();
+        let Some(held) = &mut self.held_start else {
+            return false;
+        };
+        held.at = Instant::now();
+        held.paused = !held.paused;
+        self.optimistic_playing = Some((!held.paused, Instant::now()));
+        if held.paused {
+            let silence = std::mem::take(&mut held.interrupts) || sounding;
+            self.clear_play_pending();
+            match self.target() {
+                _ if !silence => {}
+                Target::Local if self.local.playback == Playback::Paused => {}
+                Target::Local => self.backend.player(PlayerCommand::Toggle),
+                Target::Remote(device_id) => self.remote(RemoteAction::Pause, device_id),
+            }
+        } else {
+            let seed = held.seed.clone();
+            self.set_play_pending(vec![seed.clone()]);
+            self.maybe_prefetch_autoplay(&seed);
+            self.settle_held_start();
+        }
+        true
+    }
+
     fn start_play(&mut self, request: PlayRequest, shuffle_first: bool) {
-        self.restore_crossfade_volume();
+        // Whatever starts now replaces a song still held. It interrupts what
+        // that song would have.
+        let interrupts = match self.held_start.take() {
+            Some(held) => held.interrupts,
+            None => self.believed_playing(),
+        };
+        self.held_fallback = None;
+        self.soloist_user_paused = false;
+        self.soloist_stall_check = None;
+        self.soloist_last_playing = None;
+        if !self.autoplay_starting {
+            self.autoplay_chain_active = false;
+        }
         // Whatever starts now replaces a play still waiting for Liked Songs.
         self.liked_play_wait = None;
         if self.soloist_waiting() && !self.soloist_recovering() {
@@ -12754,7 +13338,11 @@ impl App {
             self.queue_recheck_at = Some(Instant::now() + QUEUE_RECHECK);
         }
         let shuffle = shuffle_first || self.shuffle_wanted;
-        if shuffle && !self.smart_playing && self.shuffle_mode().is_smart() {
+        if shuffle
+            && !self.smart_playing
+            && !self.autoplay_starting
+            && self.shuffle_mode().is_smart()
+        {
             let mut uris = if request.uris.is_empty() {
                 request
                     .context_uri
@@ -12908,6 +13496,9 @@ impl App {
             shuffle: shuffle.then_some(true),
             at: Instant::now(),
         });
+        if self.hold_lone_start(&request, interrupts) {
+            return;
+        }
         self.queue_start_pending = Some(self.target());
         // Held for Soloist, never handed to the built-in player meanwhile.
         if self.soloist_waiting() {
@@ -12924,6 +13515,20 @@ impl App {
                 let mut load = local_load(&request, shuffle);
                 load.repeat = Some(self.local_repeat());
                 self.local_list = autoplay_list(&load);
+                self.soloist_plain_list = None;
+                // `start_held` comes from this very lookup.
+                if self.settings.autoplay
+                    && !self.autoplay_starting
+                    && self.local_repeat() == RepeatMode::Off
+                    && let Some(seed) = self
+                        .local_list
+                        .as_deref()
+                        .filter(|list| list.len() == 1)
+                        .and_then(|list| list.first())
+                        .cloned()
+                {
+                    self.maybe_prefetch_autoplay(&seed);
+                }
                 let shuffle_after = shuffle
                     && load.shuffle.is_none()
                     && !load.uris.is_empty()
@@ -13011,6 +13616,26 @@ impl App {
                     self.toast(message);
                     return;
                 }
+                self.soloist_plain_list = match (&request.context_uri, request.uris.as_slice()) {
+                    (None, uris) if !uris.is_empty() => Some(uris.to_vec()),
+                    (Some(ctx), _) if ctx.starts_with("spotify:track:") => Some(vec![ctx.clone()]),
+                    _ => None,
+                };
+                if self.settings.autoplay
+                    && !self.autoplay_starting
+                    && self
+                        .now_playing_live()
+                        .is_none_or(|now| now.repeat == RepeatMode::Off)
+                    && let Some(seed) = self
+                        .soloist_plain_list
+                        .as_deref()
+                        .filter(|list| list.len() == 1)
+                        .and_then(|list| list.first())
+                        .cloned()
+                {
+                    self.maybe_prefetch_autoplay(&seed);
+                }
+                self.plays_unanswered += 1;
                 if self.smart_playing {
                     // The woven order is already arranged; keep remote shuffle
                     // off so Soloist plays the woven sequence intact while
@@ -13450,6 +14075,9 @@ impl App {
     }
 
     fn toggle_play(&mut self) {
+        if self.held_start.is_some() && self.toggle_held_start() {
+            return;
+        }
         let playing = self.now_playing().map(|now| now.playing);
         let pending = self.smart_pending.is_some();
         self.cancel_smart_shuffle_request();
@@ -13458,7 +14086,7 @@ impl App {
                 Target::Local => self.local.playback == Playback::Playing,
                 Target::Remote(_) => self
                     .remote_fresh()
-                    .is_some_and(|remote| remote.state.is_playing),
+                    .is_some_and(|remote| remote.state.is_playing || remote.state.buffering),
             };
             if !actually_playing {
                 self.optimistic_playing = Some((false, Instant::now()));
@@ -13550,8 +14178,16 @@ impl App {
     }
 
     fn seek(&mut self, position_ms: u32) {
+        // A held song has no stream yet either: it starts at the new place.
+        if let Some(held) = &mut self.held_start {
+            held.request.position_ms = position_ms;
+            if let Some(intent) = &mut self.intent_track {
+                intent.position_ms = position_ms;
+            }
+            return;
+        }
         self.last_manual_seek_at = Some(Instant::now());
-        self.restore_crossfade_volume();
+        self.soloist_stall_check = None;
         // Dragging the bar under the remembered song moves the point a press
         // of play will resume from; there is no stream to seek yet.
         if self.now_playing_live().is_none() && self.resume_track.is_some() {
@@ -13566,6 +14202,9 @@ impl App {
             }
             Target::Remote(device_id) => {
                 self.pending_remote_position = Some((position_ms, Instant::now()));
+                if let Some(fallback) = &mut self.held_fallback {
+                    fallback.alone.position_ms = position_ms;
+                }
                 self.backend.api(ApiRequest::Remote {
                     action: RemoteAction::Seek,
                     device_id,
@@ -13603,9 +14242,6 @@ impl App {
     }
 
     fn set_volume(&mut self, percent: u8, settle: bool) {
-        self.crossfade_base_volume = None;
-        self.crossfade_last_percent = None;
-        self.crossfade_last_sent = None;
         let percent = percent.min(100);
         // On a Mac, Soloist's player is the audible level until capture takes
         // over and the fader after it. Both keep the level chosen last, so the
@@ -13693,120 +14329,498 @@ impl App {
                 .is_none_or(|sent| sent.elapsed() >= SOLOIST_VOLUME_PACE)
     }
 
-    fn apply_crossfade_volume(&mut self, percent: u8, settle: bool) {
-        if !matches!(self.target(), Target::Local) {
+    /// Pushes live playback preferences (built-in dual-stream crossfade and
+    /// backend/Soloist autoplay toggle) without altering listening volume.
+    fn sync_playback_preferences(&mut self) {
+        let crossfade_secs = self.settings.crossfade_secs.min(12);
+        if crossfade_secs != self.applied_crossfade_secs {
+            self.applied_crossfade_secs = crossfade_secs;
+            self.backend.player(PlayerCommand::Crossfade(crossfade_secs));
+        }
+        let autoplay = self.settings.autoplay;
+        if autoplay != self.applied_autoplay {
+            self.applied_autoplay = autoplay;
+            self.backend.send(Command::SetAutoplay(autoplay));
+            if !autoplay {
+                self.autoplay_pending = None;
+                self.autoplay_prefetch = None;
+                self.settle_held_start();
+            }
+        }
+    }
+
+    /// Keeps built-in mixer crossfade synced with `settings.crossfade_secs`.
+    /// Crossfading happens inside the audio mixer on built-in playback and
+    /// natively in Soloist's prefs, so master volume is never mutated here.
+    fn tick_crossfade(&mut self, _ctx: &egui::Context) {
+        self.sync_playback_preferences();
+    }
+
+    /// Reports whether `uri` definitely has upcoming queued items (`Some(true)`),
+    /// definitely has an empty queue (`Some(false)`), or whether the queue was
+    /// not loaded for `uri` (`None`, e.g. queue panel closed).
+    fn queue_upcoming_for(&self, uri: &str) -> Option<bool> {
+        if !self.manual_queue.is_empty() {
+            return Some(true);
+        }
+        let fetched = self.queue.get()?;
+        if fetched
+            .currently_playing
+            .as_ref()
+            .is_some_and(|item| item.uri() == uri)
+        {
+            Some(!fetched.queue.is_empty())
+        } else {
+            None
+        }
+    }
+
+    fn is_at_standalone_or_list_end(&self, uri: &str, context_uri: Option<&str>) -> bool {
+        if self.queue_upcoming_for(uri) == Some(true) {
+            return false;
+        }
+        if matches!(self.target(), Target::Local) {
+            return match self.local_list.as_deref() {
+                Some([only]) => only == uri,
+                Some(list) if !self.local.shuffle => list.last().is_some_and(|last| last == uri),
+                _ => false,
+            };
+        }
+        match self.soloist_plain_list.as_deref() {
+            Some([only]) if only == uri => return true,
+            // The list itself says whether songs follow, whatever a queue
+            // read before it started still shows.
+            Some(list) if !self.shuffle_wanted && list.iter().any(|held| held == uri) => {
+                return list.last().is_some_and(|last| last == uri);
+            }
+            Some(list) if list.len() > 1 => {
+                // Multi-track plain list under shuffle: only treat as ended
+                // once the queue for this song is confirmed empty.
+                return self.queue_upcoming_for(uri) == Some(false);
+            }
+            _ => {}
+        }
+        let has_real_context = context_uri.is_some_and(|ctx| {
+            !ctx.is_empty()
+                && !ctx.starts_with("spotify:track:")
+                && !ctx.starts_with("spotify:webapi")
+        });
+        !has_real_context && self.queue_upcoming_for(uri) != Some(true)
+    }
+
+    fn remember_autoplay_played(&mut self, uri: &str) {
+        if !self.autoplay_chain_played.iter().any(|p| p == uri) {
+            self.autoplay_chain_played.push_back(uri.to_owned());
+            while self.autoplay_chain_played.len() > AUTOPLAY_CHAIN_KEPT {
+                self.autoplay_chain_played.pop_front();
+            }
+        }
+    }
+
+    fn maybe_prefetch_autoplay(&mut self, seed: &str) {
+        if !self.settings.autoplay || !seed.starts_with("spotify:track:") {
             return;
         }
-        let volume = percent_to_volume(percent.min(100));
-        self.local.volume = volume;
-        self.pending_local_volume = Some((volume, Instant::now()));
-        self.backend.player(if settle {
-            PlayerCommand::Volume(volume)
-        } else {
-            PlayerCommand::VolumePreview(volume)
+        // One lookup runs at a time, and a held song waits for its own.
+        if self
+            .held_start
+            .as_ref()
+            .is_some_and(|held| held.seed != seed)
+        {
+            return;
+        }
+        if self
+            .autoplay_prefetch
+            .as_ref()
+            .is_some_and(|(s, tracks)| s == seed && !tracks.is_empty())
+        {
+            return;
+        }
+        if self
+            .autoplay_pending
+            .as_ref()
+            .is_some_and(|(_, s, _)| s == seed)
+        {
+            return;
+        }
+        self.autoplay_generation = self.autoplay_generation.wrapping_add(1);
+        let generation = self.autoplay_generation;
+        self.autoplay_pending = Some((generation, seed.to_owned(), false));
+        self.backend.send(Command::AutoplayTracks {
+            generation,
+            seed: seed.to_owned(),
         });
     }
 
-    fn restore_crossfade_volume(&mut self) {
-        self.crossfade_fade_in = false;
-        self.crossfade_last_percent = None;
-        self.crossfade_last_sent = None;
-        if let Some(base) = self.crossfade_base_volume.take() {
-            self.apply_crossfade_volume(base, true);
+    fn trigger_autoplay_from(&mut self, seed: &str) -> bool {
+        if !self.settings.autoplay || !seed.starts_with("spotify:track:") {
+            return false;
         }
+        // The song before a held one ended: the held one is what comes next.
+        if self.held_start.is_some() {
+            return false;
+        }
+        if self
+            .autoplay_prefetch
+            .as_ref()
+            .is_some_and(|(s, tracks)| s == seed && !tracks.is_empty())
+        {
+            let (_, tracks) = self.autoplay_prefetch.take().expect("checked above");
+            self.start_autoplay_tracks(seed, tracks);
+            return true;
+        }
+        if let Some((_, pending_seed, play_now)) = &mut self.autoplay_pending
+            && pending_seed == seed
+        {
+            *play_now = true;
+            return true;
+        }
+        self.autoplay_generation = self.autoplay_generation.wrapping_add(1);
+        let generation = self.autoplay_generation;
+        self.autoplay_pending = Some((generation, seed.to_owned(), true));
+        self.backend.send(Command::AutoplayTracks {
+            generation,
+            seed: seed.to_owned(),
+        });
+        true
     }
 
-    /// Smoothly ramps volume down near track end and back up on the next track
-    /// while playing through the built-in player. Soloist manages its own
-    /// native dual-stream crossfade and listening volume, so master-volume
-    /// crossfading must never run on top of it.
-    fn tick_crossfade(&mut self, ctx: &egui::Context) {
-        let crossfade_secs = self.settings.crossfade_secs.min(12);
-        let eligible = matches!(self.target(), Target::Local);
-        if crossfade_secs == 0 || !eligible || self.volume_is_muted() {
-            self.restore_crossfade_volume();
-            self.crossfade_track_uri = None;
-            return;
-        }
-        let Some(now) = self.now_playing() else {
-            self.restore_crossfade_volume();
-            self.crossfade_track_uri = None;
+    fn on_autoplay_tracks(
+        &mut self,
+        generation: u64,
+        seed: String,
+        result: Result<Vec<String>, String>,
+    ) {
+        let Some((pending_gen, play_when_ready)) =
+            self.autoplay_pending.as_ref().map(|(g, _, p)| (*g, *p))
+        else {
             return;
         };
-        let uri = now.uri;
-        let playing = now.playing;
-        let loading = now.loading;
-        let duration_ms = now.duration_ms;
-        let position_ms = now.position_ms;
-        let now_volume = now.volume_percent;
-        let step_pace = CROSSFADE_STEP_PACE;
-
-        if loading {
-            ctx.request_repaint_after(step_pace);
+        if pending_gen != generation {
             return;
         }
-        if !playing || duration_ms < 2_000 {
-            self.restore_crossfade_volume();
-            self.crossfade_track_uri = Some(uri);
+        self.autoplay_pending = None;
+        if !self.settings.autoplay {
             return;
         }
-        let fade_ms = u32::from(crossfade_secs)
-            .saturating_mul(1_000)
-            .min(duration_ms / 2);
-        if self.crossfade_track_uri.as_deref() != Some(uri.as_str()) {
-            let had_previous = self.crossfade_track_uri.is_some();
-            self.crossfade_track_uri = Some(uri);
-            self.crossfade_fade_in = had_previous && position_ms < fade_ms;
+        match result {
+            Ok(raw) => {
+                let mut filtered: Vec<String> = raw
+                    .iter()
+                    .filter(|uri| {
+                        uri.as_str() != seed.as_str()
+                            && !self.autoplay_chain_played.iter().any(|p| p == *uri)
+                    })
+                    .cloned()
+                    .collect();
+                if filtered.is_empty() {
+                    filtered = raw
+                        .into_iter()
+                        .filter(|uri| uri != &seed)
+                        .collect();
+                }
+                if filtered.is_empty() {
+                    if play_when_ready && matches!(self.target(), Target::Local) {
+                        self.backend.player(PlayerCommand::Load(LoadSpec {
+                            context_uri: Some(seed),
+                            play: true,
+                            autoplay: true,
+                            ..LoadSpec::default()
+                        }));
+                    }
+                    self.settle_held_start();
+                    return;
+                }
+                if play_when_ready {
+                    let still_waiting = !self.soloist_user_paused
+                        && self
+                            .now_playing_live()
+                            .is_none_or(|now| !now.playing || now.uri == seed);
+                    if still_waiting {
+                        self.start_autoplay_tracks(&seed, filtered);
+                    }
+                } else {
+                    self.autoplay_prefetch = Some((seed, filtered));
+                }
+            }
+            Err(error) => {
+                log::debug!("autoplay tracks unavailable for {seed}: {error}");
+                if play_when_ready && matches!(self.target(), Target::Local) {
+                    self.backend.player(PlayerCommand::Load(LoadSpec {
+                        context_uri: Some(seed),
+                        play: true,
+                        autoplay: true,
+                        ..LoadSpec::default()
+                    }));
+                }
+            }
         }
+        self.settle_held_start();
+    }
 
-        let remaining_ms = duration_ms.saturating_sub(position_ms);
-        let fade_out = if fade_ms > 0 && remaining_ms < fade_ms {
-            remaining_ms as f32 / fade_ms as f32
+    /// Plays `tracks` after `seed`, in one list that starts behind it, so
+    /// Previous returns to it.
+    fn start_autoplay_tracks(&mut self, seed: &str, tracks: Vec<String>) {
+        if tracks.is_empty() {
+            return;
+        }
+        self.remember_autoplay_played(seed);
+        if let Some(first) = tracks.first() {
+            self.remember_autoplay_played(first);
+        }
+        self.autoplay_prefetch = None;
+        self.autoplay_chain_active = true;
+        // Shuffle deals out the whole list behind the song it starts with, and
+        // would play the seed again.
+        let shuffled = self.shuffle_wanted
+            || (matches!(self.target(), Target::Local) && self.local.shuffle);
+        let request = if shuffled {
+            PlayRequest::tracks(tracks).starting_at_index(0)
         } else {
-            1.0
+            PlayRequest::tracks(Self::list_from_seed(seed, tracks)).starting_at_index(1)
         };
-        let fade_in = if self.crossfade_fade_in && fade_ms > 0 {
-            if position_ms >= fade_ms {
-                self.crossfade_fade_in = false;
-                1.0
+        self.autoplay_starting = true;
+        self.play_request(request, false);
+        self.autoplay_starting = false;
+    }
+
+    /// Watches our own Soloist playback for unexpected stops at track
+    /// boundaries (mid-playlist advance stalls or standalone track ends) while
+    /// strictly ignoring deliberate mid-song pauses from this app or another
+    /// controller and active Lossless FLAC buffering.
+    fn observe_soloist_playback(&mut self) {
+        if !self.targets_own_soloist() {
+            self.soloist_stall_check = None;
+            self.soloist_last_playing = None;
+            return;
+        }
+        if self.soloist_resume.is_some()
+            || self.resume_load.is_some()
+            || self.soloist_output_switch_at.is_some()
+            || self.optimistic_playing.is_some()
+            || self.held_start.is_some()
+        {
+            return;
+        }
+        let own_id = self.soloist_device_id.as_deref();
+        let state = self.remote.as_ref().map(|r| &r.state);
+
+        // If another device took over playback, stand down immediately.
+        if let Some(state) = state
+            && state.is_playing
+            && state.device.as_ref().and_then(|d| d.id.as_deref()) != own_id
+        {
+            self.soloist_last_playing = None;
+            self.soloist_stall_check = None;
+            return;
+        }
+
+        // Active Lossless buffering is normal progress, never a stall.
+        if state.is_some_and(|s| s.buffering) {
+            self.soloist_stall_check = None;
+            return;
+        }
+
+        if let Some(state) = state
+            && state.is_playing
+            && let Some(item) = &state.item
+        {
+            self.soloist_user_paused = false;
+            self.soloist_stall_check = None;
+            let uri = item.uri().to_owned();
+            let raw_context = state
+                .context
+                .as_ref()
+                .map(|c| crate::link::canonical_context_uri(&c.uri))
+                .filter(|c| !c.is_empty() && !c.starts_with("spotify:webapi"));
+            if raw_context.as_deref().is_some_and(|ctx| {
+                ctx.starts_with("spotify:playlist:")
+                    || ctx.starts_with("spotify:album:")
+                    || ctx.starts_with("spotify:artist:")
+                    || ctx.starts_with("spotify:collection:")
+                    || ctx.starts_with("spotify:station:")
+            }) {
+                self.soloist_plain_list = None;
+            }
+            let repeat = RepeatMode::from_api(&state.repeat_state);
+            let upcoming_state = self.queue_upcoming_for(&uri);
+            let standalone_or_list_end =
+                self.is_at_standalone_or_list_end(&uri, raw_context.as_deref());
+            self.soloist_last_playing = Some(SoloistPlayingSnapshot {
+                uri: uri.clone(),
+                context_uri: raw_context,
+                duration_ms: item.duration_ms(),
+                position_ms: state.progress_ms.unwrap_or(0),
+                observed_at: Instant::now(),
+                repeat,
+                upcoming_state,
+                standalone_or_list_end,
+            });
+            if standalone_or_list_end
+                && self.settings.autoplay
+                && repeat == RepeatMode::Off
+                && uri.starts_with("spotify:track:")
+            {
+                self.maybe_prefetch_autoplay(&uri);
+            }
+            return;
+        }
+
+        // Own Soloist is no longer playing. Respect explicit user pause.
+        if self.soloist_user_paused {
+            self.soloist_stall_check = None;
+            self.soloist_last_playing = None;
+            return;
+        }
+        let Some(mut prev) = self.soloist_last_playing.clone() else {
+            self.soloist_stall_check = None;
+            return;
+        };
+
+        let cur_uri = state
+            .and_then(|s| s.item.as_ref())
+            .map(|item| item.uri().to_owned());
+        let cur_progress = state.and_then(|s| s.progress_ms).unwrap_or(0);
+        let est_pos = prev.position_ms.saturating_add(
+            prev.observed_at
+                .elapsed()
+                .as_millis()
+                .min(u32::MAX as u128) as u32,
+        );
+        let same_track = cur_uri.as_deref() == Some(prev.uri.as_str());
+        let advanced_stuck_at_start = !same_track && cur_uri.is_some() && cur_progress <= 1_500;
+        let near_end_or_wrapped = if prev.duration_ms > 0 {
+            if same_track && cur_progress > 0 {
+                cur_progress.saturating_add(4_000) >= prev.duration_ms
             } else {
-                position_ms as f32 / fade_ms as f32
+                est_pos.saturating_add(5_000) >= prev.duration_ms
+                    || (cur_progress == 0
+                        && prev.position_ms.saturating_add(8_000) >= prev.duration_ms)
             }
         } else {
-            1.0
+            cur_progress == 0 && prev.position_ms > 1_500
         };
-        let gain = fade_in.min(fade_out).clamp(0.0, 1.0);
-        if gain >= 0.999 {
-            if self.crossfade_base_volume.is_some() {
-                self.restore_crossfade_volume();
-            }
-            let until_fade_ms = remaining_ms.saturating_sub(fade_ms);
-            if until_fade_ms <= 2_500 {
-                ctx.request_repaint_after(
-                    Duration::from_millis(u64::from(until_fade_ms)).max(Duration::from_millis(50)),
-                );
-            }
+        let ended_or_reset =
+            state.is_none() || ((same_track || cur_uri.is_none()) && near_end_or_wrapped);
+
+        if !advanced_stuck_at_start && !ended_or_reset {
+            // Looks like an intentional mid-song pause (e.g. phone/headset).
+            self.soloist_stall_check = None;
+            self.soloist_last_playing = None;
             return;
         }
 
-        if self.crossfade_base_volume.is_none() && now_volume == 0 {
+        let confirm = if advanced_stuck_at_start {
+            SOLOIST_START_STALL_CONFIRM
+        } else {
+            SOLOIST_STALL_CONFIRM
+        };
+        let Some((first_seen, required, _)) = self.soloist_stall_check else {
+            self.soloist_stall_check = Some((Instant::now(), confirm, false));
+            // While confirming a track-end stop in a playlist or multi-track
+            // plain list (e.g. Smart Shuffle / Liked Songs), ask Soloist's
+            // local queue API so we know whether more tracks remain.
+            let has_multi_track_plain_list = self
+                .soloist_plain_list
+                .as_ref()
+                .is_some_and(|list| list.len() > 1);
+            if !advanced_stuck_at_start
+                && (prev.context_uri.is_some() || has_multi_track_plain_list)
+                && prev.upcoming_state.is_none()
+                && !self.queue.is_loading()
+            {
+                self.refresh_queue(false);
+            }
+            return;
+        };
+        if first_seen.elapsed() < required {
             return;
         }
-        let base = *self.crossfade_base_volume.get_or_insert(now_volume);
-        if base == 0 {
-            self.restore_crossfade_volume();
+
+        // Re-check queue state after the confirm window (may have just arrived).
+        if let Some(fresh_upcoming) = self.queue_upcoming_for(&prev.uri) {
+            prev.upcoming_state = Some(fresh_upcoming);
+        }
+        self.soloist_stall_check = None;
+        self.soloist_last_playing = None;
+        self.recover_soloist_stall(prev, advanced_stuck_at_start);
+    }
+
+    fn recover_soloist_stall(
+        &mut self,
+        prev: SoloistPlayingSnapshot,
+        advanced_stuck_at_start: bool,
+    ) {
+        let now = Instant::now();
+        self.soloist_stall_recoveries
+            .retain(|at| now.duration_since(*at) < SOLOIST_STALL_WINDOW);
+        let too_soon = self
+            .soloist_stall_recoveries
+            .last()
+            .is_some_and(|at| now.duration_since(*at) < SOLOIST_STALL_MIN_GAP);
+        if too_soon || self.soloist_stall_recoveries.len() >= SOLOIST_STALL_LIMIT {
             return;
         }
-        let target_percent = ((f32::from(base) * gain).round() as u8).min(base);
-        let due = self
-            .crossfade_last_sent
-            .is_none_or(|at| at.elapsed() >= step_pace);
-        if due && self.crossfade_last_percent != Some(target_percent) {
-            self.crossfade_last_sent = Some(Instant::now());
-            self.crossfade_last_percent = Some(target_percent);
-            self.apply_crossfade_volume(target_percent, false);
+        let Some(device_id) = self.soloist_device_id.clone() else {
+            return;
+        };
+
+        if advanced_stuck_at_start {
+            log::info!("Soloist stalled at start of next track; nudging play");
+            self.soloist_stall_recoveries.push(now);
+            self.remote(RemoteAction::Play, Some(device_id));
+            self.optimistic_playing = Some((true, now));
+        } else if prev.upcoming_state == Some(true) {
+            // Queued tracks (manual queue or confirmed playlist tracks) always
+            // advance via Next; never hijack a queue with autoplay.
+            log::info!("Soloist stalled at track end with upcoming queue; advancing to next track");
+            self.soloist_stall_recoveries.push(now);
+            self.remote(RemoteAction::Next, Some(device_id));
+            self.optimistic_playing = Some((true, now));
+        } else if prev.context_uri.is_some() {
+            // Inside a playlist/album/artist context, only switch to autoplay
+            // when the queue for this track is CONFIRMED empty (end of context)
+            // and repeat is off. If queue state is unknown (panel closed),
+            // advance with Next so we never hijack a playlist mid-way.
+            if prev.upcoming_state == Some(false)
+                && prev.repeat == RepeatMode::Off
+                && self.settings.autoplay
+                && prev.uri.starts_with("spotify:track:")
+            {
+                log::info!(
+                    "Soloist reached end of {:?} at {}; starting similar songs",
+                    prev.context_uri,
+                    prev.uri
+                );
+                self.soloist_stall_recoveries.push(now);
+                self.trigger_autoplay_from(&prev.uri);
+            } else {
+                log::info!(
+                    "Soloist stalled at track end in {:?}; advancing to next track",
+                    prev.context_uri
+                );
+                self.soloist_stall_recoveries.push(now);
+                self.remote(RemoteAction::Next, Some(device_id));
+                self.optimistic_playing = Some((true, now));
+            }
+        } else if !prev.standalone_or_list_end && prev.upcoming_state != Some(false) {
+            // Multi-track plain list (e.g. Smart Shuffle or Liked Songs) with
+            // unknown queue state: advance via Next instead of hijacking into
+            // autoplay mid-list.
+            log::info!(
+                "Soloist stalled at track end in multi-track list; advancing to next track"
+            );
+            self.soloist_stall_recoveries.push(now);
+            self.remote(RemoteAction::Next, Some(device_id));
+            self.optimistic_playing = Some((true, now));
+        } else if prev.repeat == RepeatMode::Off
+            && self.settings.autoplay
+            && prev.uri.starts_with("spotify:track:")
+        {
+            log::info!("Soloist finished {}; continuing with similar songs", prev.uri);
+            self.soloist_stall_recoveries.push(now);
+            self.trigger_autoplay_from(&prev.uri);
         }
-        ctx.request_repaint_after(step_pace);
     }
 
     fn reconcile_remote_volume(&mut self, seq: u64, state: Option<&PlaybackState>) {
@@ -14003,6 +15017,7 @@ impl App {
                 });
             }
         }
+        self.settle_held_start();
     }
 
     /// Records only explicit choices for the currently verified account.
@@ -14339,6 +15354,13 @@ impl App {
     }
 
     fn write_queue_adds(&mut self, uris: Vec<String>, pending_start: usize) {
+        // Spotify refuses a queued song while nothing plays: start the held
+        // song now, so that there is something to queue behind.
+        if self.held_start.as_ref().is_some_and(|held| !held.paused)
+            && self.now_playing_live().is_none()
+        {
+            self.start_held(Vec::new());
+        }
         let target = self.target();
         let device_id = match &target {
             Target::Local => self.local_device_id.clone(),
@@ -15170,6 +16192,16 @@ impl App {
         if matches!(&action, Action::Transfer(_) | Action::ActivateReceiver(_)) {
             self.clear_smart_shuffle();
         }
+        if matches!(
+            &action,
+            Action::Next
+                | Action::Previous
+                | Action::Transfer(_)
+                | Action::ActivateReceiver(_)
+                | Action::SetSoloist(_)
+        ) {
+            self.cancel_held_start();
+        }
         // Pausing, skipping or choosing a device is a newer choice than a
         // Liked Songs play still waiting for its songs: it must not start
         // later and undo it.
@@ -15381,11 +16413,29 @@ impl App {
                 self.step_resume(true);
             }
             Action::Next => {
-                self.restore_crossfade_volume();
                 self.resume_load = None;
+                self.soloist_user_paused = false;
+                self.soloist_stall_check = None;
+                let target = self.target();
+                // On a standalone searched track (or the end of a plain list)
+                // with Repeat Off and nothing queued ahead, pressing Next
+                // starts similar songs instead of ending in silence.
+                if self.settings.autoplay
+                    && self.manual_queue.is_empty()
+                    && self.queue.get().is_none_or(|q| q.queue.is_empty())
+                    && let Some(now) = self.now_playing_live()
+                    && now.repeat == RepeatMode::Off
+                    && now.uri.starts_with("spotify:track:")
+                    && self.is_at_standalone_or_list_end(
+                        &now.uri,
+                        self.playing_context_uri().as_deref(),
+                    )
+                    && self.trigger_autoplay_from(&now.uri)
+                {
+                    return;
+                }
                 // Move the queue head to the playing row immediately. Do not
                 // pop when there is no active playback target.
-                let target = self.target();
                 if !matches!(target, Target::Remote(None)) || self.remote_fresh().is_some() {
                     self.pop_queue_head();
                 }
@@ -15405,8 +16455,9 @@ impl App {
                 }
             }
             Action::Previous => {
-                self.restore_crossfade_volume();
                 self.resume_load = None;
+                self.soloist_user_paused = false;
+                self.soloist_stall_check = None;
                 // Next names its expected destination so the row moves before
                 // the engine does. Previous has no forward queue row to name;
                 // discard that expectation or a quick Next, Previous leaves
@@ -16367,6 +17418,7 @@ impl App {
             Action::SettingsChanged => {
                 self.settings_dirty = true;
                 ctx.set_theme(self.theme_preference());
+                self.sync_playback_preferences();
             }
             Action::SetStartWithComputer(start) => {
                 self.autostart_wanted = Some(start);
@@ -17456,7 +18508,10 @@ impl App {
             self.reachable = conditions.online;
             self.backend.network_status(conditions.online);
         }
-        if crate::power::playback_needs_activity(&self.local) {
+        let playing_here = crate::power::playback_needs_activity(&self.local)
+            || (self.targets_own_soloist()
+                && self.now_playing_live().is_some_and(|now| now.playing));
+        if playing_here {
             self.playback_activity
                 .get_or_insert_with(|| crate::power::Activity::begin("Spotify playback"));
             let power = &self.power;
@@ -18319,6 +19374,7 @@ pub fn engine_config(
         normalisation: settings.normalisation,
         autoplay: settings.autoplay,
         gapless: settings.gapless,
+        crossfade_secs: settings.crossfade_secs.min(12),
         buffer_ms: settings.audio_buffer_ms,
         audio_device: settings
             .audio_device
@@ -18694,11 +19750,18 @@ fn autoplay_seed(
         || !after.connected
         || after.playback != Playback::Stopped
         || before.playback != Playback::Playing
+        || before.repeat != RepeatMode::Off
     {
         return None;
     }
     let track = before.track.as_ref()?;
-    if list?.last() != Some(&track.uri) || track.duration_ms == 0 {
+    let list = list?;
+    let is_final = if before.shuffle {
+        list.iter().any(|uri| uri == &track.uri)
+    } else {
+        list.last() == Some(&track.uri)
+    };
+    if !is_final || track.duration_ms == 0 {
         return None;
     }
     let near_end = before.position_now() + 3_000 >= track.duration_ms;
@@ -22318,18 +23381,9 @@ mod tests {
     #[test]
     fn switching_to_last_week_ranks_local_history_without_api_requests() {
         let mut app = connected_listener();
-        let now = jiff::Timestamp::now().to_string();
-        app.recents.items.push(crate::api::models::PlayHistory {
-            track: song("spotify:track:once"),
-            played_at: Some(now.clone()),
-            context: None,
-        });
-        for _ in 0..2 {
-            app.recents.items.push(crate::api::models::PlayHistory {
-                track: song("spotify:track:twice"),
-                played_at: Some(now.clone()),
-                context: None,
-            });
+        let now = jiff::Timestamp::now();
+        for id in ["twice", "twice", "once"] {
+            app.plays.record(song(&format!("spotify:track:{id}")), now);
         }
         app.rebuild_recents();
         app.backend.take_top_tracks_requests();
@@ -22390,15 +23444,13 @@ mod tests {
     }
 
     #[test]
-    fn manual_skip_restores_crossfade_base_volume() {
+    fn manual_skip_preserves_volume_with_crossfade_enabled() {
         let mut app = headless_app();
         app.local.connected = true;
         app.local.playback = Playback::Playing;
-        app.crossfade_base_volume = Some(75);
-        app.crossfade_last_percent = Some(10);
-        app.local.volume = percent_to_volume(10);
+        app.settings.crossfade_secs = 6;
+        app.local.volume = percent_to_volume(75);
         app.apply(Action::Next, &egui::Context::default());
-        assert_eq!(app.crossfade_base_volume, None);
         assert_eq!(app.local.volume, percent_to_volume(75));
     }
 
@@ -27909,6 +28961,11 @@ mod tests {
         app.bind_soloist_device();
         assert!(app.queued_play.is_none());
         assert_eq!(app.selected_device.as_deref(), Some("own"));
+        // It is sent once, when its wait for similar songs is over.
+        assert!(app.backend.take_remote_play_requests().is_empty());
+        held_wait_runs_out(&mut app);
+        app.settle_held_start();
+        app.settle_held_start();
         assert_eq!(app.backend.take_remote_play_requests().len(), 1);
         app.backend.shutdown();
     }
@@ -27972,6 +29029,7 @@ mod tests {
         let saved = app.soloist_status.clone();
         app.on_soloist(Update::OutputSwitching {
             uri: Some("spotify:track:kept".into()),
+            context_uri: None,
             position_ms: Some(42_000),
             was_playing,
             captured_at: Instant::now(),
@@ -29596,6 +30654,9 @@ mod tests {
         for (choice, expected) in [
             (ThemeChoice::Dark, Palette::dark()),
             (ThemeChoice::Light, Palette::light()),
+            (ThemeChoice::Monolith, Palette::monolith()),
+            (ThemeChoice::Graphite, Palette::graphite()),
+            (ThemeChoice::Abyss, Palette::abyss()),
             (ThemeChoice::SpotifastModern, Palette::spotifast_modern()),
             (ThemeChoice::Glass, Palette::glass()),
         ] {
@@ -42667,7 +43728,7 @@ mod tests {
     }
 
     #[test]
-    fn crossfade_fades_volume_and_restores_base_volume() {
+    fn crossfade_syncs_audio_engine_without_mutating_master_volume() {
         let ctx = egui::Context::default();
         let mut app = headless_app();
         let base_volume = percent_to_volume(80);
@@ -42677,7 +43738,6 @@ mod tests {
         app.local.volume = base_volume;
         app.local.position_at = None;
         app.settings.volume = base_volume;
-        app.settings.crossfade_secs = 5;
         app.local.track = Some(crate::player::LocalTrack {
             uri: "spotify:track:a".into(),
             title: "Track A".into(),
@@ -42685,47 +43745,24 @@ mod tests {
             ..Default::default()
         });
         app.local.position_ms = 197_500;
+        let _ = app.backend.take_player_commands();
 
+        // Changing crossfade sends PlayerCommand::Crossfade and never distorts master volume.
+        app.settings.crossfade_secs = 5;
         app.tick_crossfade(&ctx);
-        assert_eq!(volume_to_percent(app.local.volume), 40);
+        assert_eq!(app.backend.take_player_commands(), vec![PlayerCommand::Crossfade(5)]);
+        assert_eq!(app.local.volume, base_volume);
         assert_eq!(app.now_playing().unwrap().volume_percent, 80);
         assert_eq!(app.settings.volume, base_volume);
 
-        // Next track starts: fade in from current position without changing UI volume.
-        app.local.track = Some(crate::player::LocalTrack {
-            uri: "spotify:track:b".into(),
-            title: "Track B".into(),
-            duration_ms: 180_000,
-            ..Default::default()
-        });
-        app.local.position_ms = 2_500;
-        app.crossfade_last_sent = None;
+        // No duplicate commands while setting is unchanged.
         app.tick_crossfade(&ctx);
-        assert_eq!(volume_to_percent(app.local.volume), 40);
-        assert_eq!(app.now_playing().unwrap().volume_percent, 80);
+        assert!(app.backend.take_player_commands().is_empty());
 
-        // Past fade-in window: restore base volume cleanly.
-        app.local.position_ms = 6_000;
-        app.tick_crossfade(&ctx);
-        assert_eq!(app.local.volume, base_volume);
-        assert!(app.crossfade_base_volume.is_none());
-
-        // Enter fade-out then pause -> restores base volume.
-        app.local.position_ms = 178_000;
-        app.crossfade_last_sent = None;
-        app.tick_crossfade(&ctx);
-        assert_eq!(volume_to_percent(app.local.volume), 32);
-        app.local.playback = Playback::Paused;
-        app.tick_crossfade(&ctx);
-        assert_eq!(app.local.volume, base_volume);
-
-        // Enter fade-out then disable crossfade -> restores base volume.
-        app.local.playback = Playback::Playing;
-        app.crossfade_last_sent = None;
-        app.tick_crossfade(&ctx);
-        assert_eq!(volume_to_percent(app.local.volume), 32);
+        // Disabling crossfade syncs 0 immediately without touching volume.
         app.settings.crossfade_secs = 0;
         app.tick_crossfade(&ctx);
+        assert_eq!(app.backend.take_player_commands(), vec![PlayerCommand::Crossfade(0)]);
         assert_eq!(app.local.volume, base_volume);
         app.backend.shutdown();
     }
@@ -42751,15 +43788,1728 @@ mod tests {
             received_at: Instant::now(),
         });
         app.tick_crossfade(&ctx);
-        assert!(app.crossfade_base_volume.is_none());
+        assert_eq!(app.soloist_prefs().crossfade_secs, 7);
+        assert_eq!(app.now_playing().unwrap().volume_percent, 70);
         assert!(app.backend.take_remote_play_requests().is_empty());
 
         // Transition to next track inside the 7s window: still never touches Soloist volume.
         app.remote.as_mut().unwrap().state.item = Some(queued_song("spotify:track:b"));
         app.remote.as_mut().unwrap().state.progress_ms = Some(400);
         app.tick_crossfade(&ctx);
-        assert!(app.crossfade_base_volume.is_none());
+        assert_eq!(app.now_playing().unwrap().volume_percent, 70);
         assert!(app.backend.take_remote_play_requests().is_empty());
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn output_switch_preserves_playlist_context_when_track_advanced() {
+        use crate::soloist::Update;
+        let (_ctx, mut app) = listening_on_soloist("soloist-switch-keeps-context");
+        app.remote = Some(RemoteSnapshot {
+            state: PlaybackState {
+                device: Some(app.devices[0].clone()),
+                item: Some(queued_song("spotify:track:old")),
+                context: Some(crate::api::models::Context {
+                    uri: "spotify:playlist:pl1".into(),
+                    kind: "playlist".into(),
+                }),
+                is_playing: true,
+                progress_ms: Some(199_000),
+                ..Default::default()
+            },
+            received_at: Instant::now(),
+        });
+        let saved = app.soloist_status.clone();
+        // Soloist advanced to track:new before the UI polled it, carrying the playlist context.
+        app.on_soloist(Update::OutputSwitching {
+            uri: Some("spotify:track:new".into()),
+            context_uri: Some("spotify:playlist:pl1".into()),
+            position_ms: Some(12_000),
+            was_playing: true,
+            captured_at: Instant::now(),
+        });
+        assert_eq!(
+            app.soloist_resume.as_ref().and_then(|s| s.context_uri.as_deref()),
+            Some("spotify:playlist:pl1")
+        );
+        app.on_soloist(Update::Status(saved));
+        app.bind_soloist_device();
+        app.handle_api(ApiResponse::PlaybackState {
+            seq: app.remote_poll_seq,
+            result: Ok(None),
+        });
+        let requests = app.backend.take_remote_play_requests();
+        assert!(matches!(
+            requests.as_slice(),
+            [ApiRequest::Remote { play: Some(req), .. }]
+                if req.context_uri.as_deref() == Some("spotify:playlist:pl1")
+                    && req.offset_uri.as_deref() == Some("spotify:track:new")
+                    && req.position_ms == 12_000
+        ));
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn soloist_stall_watchdog_advances_playlist_and_respects_user_pause() {
+        let (_ctx, mut app) = listening_on_soloist("soloist-stall-watchdog");
+        let own = app.devices[0].clone();
+        let song = |uri: &str| {
+            crate::api::models::PlayableItem::Track(Track {
+                uri: uri.into(),
+                duration_ms: 180_000,
+                ..Default::default()
+            })
+        };
+        app.queue = loaded_queue("spotify:track:a", &["spotify:track:b"]);
+
+        // 1. Playing near end of a playlist track.
+        app.handle_api(ApiResponse::PlaybackState {
+            seq: app.remote_poll_seq,
+            result: Ok(Some(PlaybackState {
+                device: Some(own.clone()),
+                item: Some(song("spotify:track:a")),
+                context: Some(crate::api::models::Context {
+                    uri: "spotify:playlist:pl-watch".into(),
+                    kind: "playlist".into(),
+                }),
+                is_playing: true,
+                progress_ms: Some(179_000),
+                ..Default::default()
+            })),
+        });
+        assert!(app.soloist_last_playing.is_some());
+
+        // 2. Soloist unexpectedly stops at track end (progress reset to 0).
+        app.handle_api(ApiResponse::PlaybackState {
+            seq: app.remote_poll_seq,
+            result: Ok(Some(PlaybackState {
+                device: Some(own.clone()),
+                item: Some(song("spotify:track:a")),
+                context: Some(crate::api::models::Context {
+                    uri: "spotify:playlist:pl-watch".into(),
+                    kind: "playlist".into(),
+                }),
+                is_playing: false,
+                progress_ms: Some(0),
+                ..Default::default()
+            })),
+        });
+        assert!(app.soloist_stall_check.is_some());
+        // Still inside confirm grace -> no premature action.
+        assert!(app.backend.take_remote_play_requests().is_empty());
+
+        // 3. After confirm grace elapses, watchdog sends Next.
+        app.soloist_stall_check = Some((
+            Instant::now() - SOLOIST_STALL_CONFIRM - Duration::from_millis(50),
+            SOLOIST_STALL_CONFIRM,
+            true,
+        ));
+        app.handle_api(ApiResponse::PlaybackState {
+            seq: app.remote_poll_seq,
+            result: Ok(Some(PlaybackState {
+                device: Some(own.clone()),
+                item: Some(song("spotify:track:a")),
+                context: Some(crate::api::models::Context {
+                    uri: "spotify:playlist:pl-watch".into(),
+                    kind: "playlist".into(),
+                }),
+                is_playing: false,
+                progress_ms: Some(0),
+                ..Default::default()
+            })),
+        });
+        assert_eq!(app.soloist_stall_recoveries.len(), 1);
+        assert!(app.optimistic_playing.is_some_and(|(p, _)| p));
+
+        // 4. Mid-song external pause (at 60s of 180s) must NEVER trigger recovery.
+        app.optimistic_playing = None;
+        app.soloist_stall_recoveries.clear();
+        app.handle_api(ApiResponse::PlaybackState {
+            seq: app.remote_poll_seq,
+            result: Ok(Some(PlaybackState {
+                device: Some(own.clone()),
+                item: Some(song("spotify:track:b")),
+                context: Some(crate::api::models::Context {
+                    uri: "spotify:playlist:pl-watch".into(),
+                    kind: "playlist".into(),
+                }),
+                is_playing: true,
+                progress_ms: Some(60_000),
+                ..Default::default()
+            })),
+        });
+        app.handle_api(ApiResponse::PlaybackState {
+            seq: app.remote_poll_seq,
+            result: Ok(Some(PlaybackState {
+                device: Some(own),
+                item: Some(song("spotify:track:b")),
+                context: Some(crate::api::models::Context {
+                    uri: "spotify:playlist:pl-watch".into(),
+                    kind: "playlist".into(),
+                }),
+                is_playing: false,
+                progress_ms: Some(61_000),
+                ..Default::default()
+            })),
+        });
+        assert!(app.soloist_stall_check.is_none());
+        assert!(app.soloist_stall_recoveries.is_empty());
+
+        // 5. Explicit user pause near track end must NEVER trigger recovery.
+        app.handle_api(ApiResponse::PlaybackState {
+            seq: app.remote_poll_seq,
+            result: Ok(Some(PlaybackState {
+                device: Some(app.devices[0].clone()),
+                item: Some(song("spotify:track:b")),
+                context: Some(crate::api::models::Context {
+                    uri: "spotify:playlist:pl-watch".into(),
+                    kind: "playlist".into(),
+                }),
+                is_playing: true,
+                progress_ms: Some(179_000),
+                ..Default::default()
+            })),
+        });
+        app.remote(RemoteAction::Pause, app.soloist_device_id.clone());
+        assert!(app.soloist_user_paused);
+        app.handle_api(ApiResponse::PlaybackState {
+            seq: app.remote_poll_seq,
+            result: Ok(Some(PlaybackState {
+                device: Some(app.devices[0].clone()),
+                item: Some(song("spotify:track:b")),
+                context: Some(crate::api::models::Context {
+                    uri: "spotify:playlist:pl-watch".into(),
+                    kind: "playlist".into(),
+                }),
+                is_playing: false,
+                progress_ms: Some(0),
+                ..Default::default()
+            })),
+        });
+        assert!(app.soloist_stall_check.is_none());
+        assert!(app.soloist_stall_recoveries.is_empty());
+
+        // 6. Advancing to a new track that stalls paused at 0ms nudges Play.
+        app.soloist_user_paused = false;
+        app.handle_api(ApiResponse::PlaybackState {
+            seq: app.remote_poll_seq,
+            result: Ok(Some(PlaybackState {
+                device: Some(app.devices[0].clone()),
+                item: Some(song("spotify:track:b")),
+                context: Some(crate::api::models::Context {
+                    uri: "spotify:playlist:pl-watch".into(),
+                    kind: "playlist".into(),
+                }),
+                is_playing: true,
+                progress_ms: Some(175_000),
+                ..Default::default()
+            })),
+        });
+        let _ = app.backend.take_remote_play_requests();
+        app.handle_api(ApiResponse::PlaybackState {
+            seq: app.remote_poll_seq,
+            result: Ok(Some(PlaybackState {
+                device: Some(app.devices[0].clone()),
+                item: Some(song("spotify:track:c")),
+                context: Some(crate::api::models::Context {
+                    uri: "spotify:playlist:pl-watch".into(),
+                    kind: "playlist".into(),
+                }),
+                is_playing: false,
+                progress_ms: Some(0),
+                ..Default::default()
+            })),
+        });
+        assert!(app.soloist_stall_check.is_some());
+        app.soloist_stall_check = Some((
+            Instant::now() - SOLOIST_START_STALL_CONFIRM - Duration::from_millis(50),
+            SOLOIST_START_STALL_CONFIRM,
+            true,
+        ));
+        app.handle_api(ApiResponse::PlaybackState {
+            seq: app.remote_poll_seq,
+            result: Ok(Some(PlaybackState {
+                device: Some(app.devices[0].clone()),
+                item: Some(song("spotify:track:c")),
+                context: Some(crate::api::models::Context {
+                    uri: "spotify:playlist:pl-watch".into(),
+                    kind: "playlist".into(),
+                }),
+                is_playing: false,
+                progress_ms: Some(0),
+                ..Default::default()
+            })),
+        });
+        let nudges = app.backend.take_remote_play_requests();
+        assert!(matches!(
+            nudges.as_slice(),
+            [ApiRequest::Remote {
+                action: RemoteAction::Play,
+                play: None,
+                ..
+            }]
+        ));
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn soloist_watchdog_preserves_playlist_with_closed_queue_and_ignores_buffering() {
+        let (_ctx, mut app) = listening_on_soloist("soloist-watchdog-regressions");
+        let own = app.devices[0].clone();
+        let song = |uri: &str| {
+            crate::api::models::PlayableItem::Track(Track {
+                uri: uri.into(),
+                duration_ms: 180_000,
+                ..Default::default()
+            })
+        };
+        app.settings.autoplay = true;
+        // Queue panel is CLOSED (Loadable::NotLoaded -> self.queue.get() == None).
+        app.queue = Loadable::NotLoaded;
+
+        // 1. Mid-playlist stall with closed queue must send Next, NEVER hijack with autoplay!
+        app.handle_api(ApiResponse::PlaybackState {
+            seq: app.remote_poll_seq,
+            result: Ok(Some(PlaybackState {
+                device: Some(own.clone()),
+                item: Some(song("spotify:track:p1")),
+                context: Some(crate::api::models::Context {
+                    uri: "spotify:playlist:pl-closed-q".into(),
+                    kind: "playlist".into(),
+                }),
+                is_playing: true,
+                progress_ms: Some(179_000),
+                ..Default::default()
+            })),
+        });
+        app.handle_api(ApiResponse::PlaybackState {
+            seq: app.remote_poll_seq,
+            result: Ok(Some(PlaybackState {
+                device: Some(own.clone()),
+                item: Some(song("spotify:track:p1")),
+                context: Some(crate::api::models::Context {
+                    uri: "spotify:playlist:pl-closed-q".into(),
+                    kind: "playlist".into(),
+                }),
+                is_playing: false,
+                progress_ms: Some(0),
+                ..Default::default()
+            })),
+        });
+        app.soloist_stall_check = Some((
+            Instant::now() - SOLOIST_STALL_CONFIRM - Duration::from_millis(50),
+            SOLOIST_STALL_CONFIRM,
+            true,
+        ));
+        let _ = app.backend.take_remote_play_requests();
+        let _ = app.backend.take_remote_actions();
+        let _ = app.backend.take_autoplay_track_requests();
+        app.handle_api(ApiResponse::PlaybackState {
+            seq: app.remote_poll_seq,
+            result: Ok(Some(PlaybackState {
+                device: Some(own.clone()),
+                item: Some(song("spotify:track:p1")),
+                context: Some(crate::api::models::Context {
+                    uri: "spotify:playlist:pl-closed-q".into(),
+                    kind: "playlist".into(),
+                }),
+                is_playing: false,
+                progress_ms: Some(0),
+                ..Default::default()
+            })),
+        });
+        assert!(
+            app.backend.take_autoplay_track_requests().is_empty(),
+            "must never abandon playlist for autoplay when queue panel is closed"
+        );
+        assert_eq!(app.backend.take_remote_actions(), vec![RemoteAction::Next]);
+
+        // 2. Active Lossless FLAC buffering must NEVER arm stall watchdog.
+        app.optimistic_playing = None;
+        app.soloist_stall_recoveries.clear();
+        app.handle_api(ApiResponse::PlaybackState {
+            seq: app.remote_poll_seq,
+            result: Ok(Some(PlaybackState {
+                device: Some(own.clone()),
+                item: Some(song("spotify:track:p2")),
+                context: Some(crate::api::models::Context {
+                    uri: "spotify:playlist:pl-closed-q".into(),
+                    kind: "playlist".into(),
+                }),
+                is_playing: true,
+                progress_ms: Some(179_000),
+                ..Default::default()
+            })),
+        });
+        app.handle_api(ApiResponse::PlaybackState {
+            seq: app.remote_poll_seq,
+            result: Ok(Some(PlaybackState {
+                device: Some(own.clone()),
+                item: Some(song("spotify:track:p3")),
+                context: Some(crate::api::models::Context {
+                    uri: "spotify:playlist:pl-closed-q".into(),
+                    kind: "playlist".into(),
+                }),
+                is_playing: false,
+                buffering: true,
+                progress_ms: Some(0),
+                ..Default::default()
+            })),
+        });
+        assert!(app.soloist_stall_check.is_none());
+
+        // 3. External restart-to-0 + pause early in a song must NEVER trigger recovery.
+        app.handle_api(ApiResponse::PlaybackState {
+            seq: app.remote_poll_seq,
+            result: Ok(Some(PlaybackState {
+                device: Some(own.clone()),
+                item: Some(song("spotify:track:p3")),
+                context: Some(crate::api::models::Context {
+                    uri: "spotify:playlist:pl-closed-q".into(),
+                    kind: "playlist".into(),
+                }),
+                is_playing: true,
+                progress_ms: Some(10_000),
+                ..Default::default()
+            })),
+        });
+        app.handle_api(ApiResponse::PlaybackState {
+            seq: app.remote_poll_seq,
+            result: Ok(Some(PlaybackState {
+                device: Some(own.clone()),
+                item: Some(song("spotify:track:p3")),
+                context: Some(crate::api::models::Context {
+                    uri: "spotify:playlist:pl-closed-q".into(),
+                    kind: "playlist".into(),
+                }),
+                is_playing: false,
+                progress_ms: Some(0),
+                ..Default::default()
+            })),
+        });
+        assert!(app.soloist_stall_check.is_none());
+
+        // 4. Standalone song with a manually queued song ahead must advance with Next, not autoplay.
+        app.soloist_plain_list = Some(vec!["spotify:track:solo1".into()]);
+        app.manual_queue.push("spotify:track:queued1".into());
+        app.handle_api(ApiResponse::PlaybackState {
+            seq: app.remote_poll_seq,
+            result: Ok(Some(PlaybackState {
+                device: Some(own.clone()),
+                item: Some(song("spotify:track:solo1")),
+                is_playing: true,
+                progress_ms: Some(179_000),
+                ..Default::default()
+            })),
+        });
+        app.handle_api(ApiResponse::PlaybackState {
+            seq: app.remote_poll_seq,
+            result: Ok(Some(PlaybackState {
+                device: Some(own.clone()),
+                item: Some(song("spotify:track:solo1")),
+                is_playing: false,
+                progress_ms: Some(0),
+                ..Default::default()
+            })),
+        });
+        app.soloist_stall_check = Some((
+            Instant::now() - SOLOIST_STALL_CONFIRM - Duration::from_millis(50),
+            SOLOIST_STALL_CONFIRM,
+            true,
+        ));
+        let _ = app.backend.take_remote_actions();
+        app.handle_api(ApiResponse::PlaybackState {
+            seq: app.remote_poll_seq,
+            result: Ok(Some(PlaybackState {
+                device: Some(own),
+                item: Some(song("spotify:track:solo1")),
+                is_playing: false,
+                progress_ms: Some(0),
+                ..Default::default()
+            })),
+        });
+        assert_eq!(app.backend.take_remote_actions(), vec![RemoteAction::Next]);
+
+        // 5. PlaybackState poll error clears stall_check so we never spin-poll.
+        app.soloist_stall_check = Some((Instant::now(), SOLOIST_STALL_CONFIRM, true));
+        app.handle_api(ApiResponse::PlaybackState {
+            seq: app.remote_poll_seq,
+            result: Err(crate::api::ApiError::Network("timeout".into())),
+        });
+        assert!(app.soloist_stall_check.is_none());
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn soloist_watchdog_guards_external_pause_item_none_and_plain_lists() {
+        let (_ctx, mut app) = listening_on_soloist("soloist-watchdog-surgical");
+        app.settings.autoplay = true;
+        let own = app.devices[0].clone();
+        let song = |uri: &str| {
+            let mut item = queued_song(uri);
+            if let crate::api::models::PlayableItem::Track(ref mut t) = item {
+                t.duration_ms = 180_000;
+            }
+            item
+        };
+
+        // 1. Delayed poll after external mid-song pause (60s/180s) must NOT
+        // treat elapsed wall-clock time as reaching track end.
+        app.handle_api(ApiResponse::PlaybackState {
+            seq: app.remote_poll_seq,
+            result: Ok(Some(PlaybackState {
+                device: Some(own.clone()),
+                item: Some(song("spotify:track:midpause")),
+                context: Some(crate::api::models::Context {
+                    uri: "spotify:playlist:pl-mid".into(),
+                    kind: "playlist".into(),
+                }),
+                is_playing: true,
+                progress_ms: Some(60_000),
+                ..Default::default()
+            })),
+        });
+        app.soloist_last_playing.as_mut().unwrap().observed_at =
+            Instant::now() - Duration::from_secs(300);
+        app.handle_api(ApiResponse::PlaybackState {
+            seq: app.remote_poll_seq,
+            result: Ok(Some(PlaybackState {
+                device: Some(own.clone()),
+                item: Some(song("spotify:track:midpause")),
+                context: Some(crate::api::models::Context {
+                    uri: "spotify:playlist:pl-mid".into(),
+                    kind: "playlist".into(),
+                }),
+                is_playing: false,
+                progress_ms: Some(60_000),
+                ..Default::default()
+            })),
+        });
+        assert!(
+            app.soloist_stall_check.is_none(),
+            "mid-song external pause must never arm stall watchdog"
+        );
+
+        // 2. Standalone track ending with `Some(PlaybackState { item: None, is_playing: false })`
+        // must still trigger autoplay after the confirm window.
+        app.soloist_plain_list = Some(vec!["spotify:track:only-one".into()]);
+        app.handle_api(ApiResponse::PlaybackState {
+            seq: app.remote_poll_seq,
+            result: Ok(Some(PlaybackState {
+                device: Some(own.clone()),
+                item: Some(song("spotify:track:only-one")),
+                is_playing: true,
+                repeat_state: "off".into(),
+                progress_ms: Some(178_000),
+                ..Default::default()
+            })),
+        });
+        app.handle_api(ApiResponse::PlaybackState {
+            seq: app.remote_poll_seq,
+            result: Ok(Some(PlaybackState {
+                device: Some(own.clone()),
+                item: None,
+                is_playing: false,
+                progress_ms: None,
+                ..Default::default()
+            })),
+        });
+        assert!(app.soloist_stall_check.is_some());
+        assert!(matches!(
+            app.autoplay_pending,
+            Some((_, ref seed, false)) if seed == "spotify:track:only-one"
+        ));
+        app.soloist_stall_check = Some((
+            Instant::now() - SOLOIST_STALL_CONFIRM - Duration::from_millis(50),
+            SOLOIST_STALL_CONFIRM,
+            true,
+        ));
+        app.handle_api(ApiResponse::PlaybackState {
+            seq: app.remote_poll_seq,
+            result: Ok(Some(PlaybackState {
+                device: Some(own.clone()),
+                item: None,
+                is_playing: false,
+                progress_ms: None,
+                ..Default::default()
+            })),
+        });
+        assert!(
+            matches!(
+                app.autoplay_pending,
+                Some((_, ref seed, true)) if seed == "spotify:track:only-one"
+            ),
+            "item: None at track end must promote pending prefetch into immediate autoplay"
+        );
+        app.autoplay_pending = None;
+
+        // 3. Multi-track plain list (e.g. Smart Shuffle / Liked Songs) mid-list
+        // with closed queue panel must advance with Next, not hijack into autoplay.
+        app.optimistic_playing = None;
+        app.soloist_stall_recoveries.clear();
+        app.queue = Loadable::NotLoaded;
+        app.soloist_plain_list = Some(vec![
+            "spotify:track:ss1".into(),
+            "spotify:track:ss2".into(),
+            "spotify:track:ss3".into(),
+        ]);
+        app.handle_api(ApiResponse::PlaybackState {
+            seq: app.remote_poll_seq,
+            result: Ok(Some(PlaybackState {
+                device: Some(own.clone()),
+                item: Some(song("spotify:track:ss1")),
+                is_playing: true,
+                repeat_state: "off".into(),
+                progress_ms: Some(178_000),
+                ..Default::default()
+            })),
+        });
+        app.handle_api(ApiResponse::PlaybackState {
+            seq: app.remote_poll_seq,
+            result: Ok(Some(PlaybackState {
+                device: Some(own.clone()),
+                item: Some(song("spotify:track:ss1")),
+                is_playing: false,
+                progress_ms: Some(0),
+                ..Default::default()
+            })),
+        });
+        assert!(app.soloist_stall_check.is_some());
+        app.soloist_stall_check = Some((
+            Instant::now() - SOLOIST_STALL_CONFIRM - Duration::from_millis(50),
+            SOLOIST_STALL_CONFIRM,
+            true,
+        ));
+        let _ = app.backend.take_autoplay_track_requests();
+        let _ = app.backend.take_remote_actions();
+        app.handle_api(ApiResponse::PlaybackState {
+            seq: app.remote_poll_seq,
+            result: Ok(Some(PlaybackState {
+                device: Some(own),
+                item: Some(song("spotify:track:ss1")),
+                is_playing: false,
+                progress_ms: Some(0),
+                ..Default::default()
+            })),
+        });
+        assert!(
+            app.backend.take_autoplay_track_requests().is_empty(),
+            "must not hijack mid-list Smart Shuffle / Liked Songs into autoplay"
+        );
+        assert_eq!(app.backend.take_remote_actions(), vec![RemoteAction::Next]);
+        app.backend.shutdown();
+    }
+
+    fn timed_song(uri: &str) -> crate::api::models::PlayableItem {
+        PlayableItem::Track(Track {
+            uri: uri.into(),
+            name: uri.into(),
+            duration_ms: 180_000,
+            ..Default::default()
+        })
+    }
+
+    /// Our own Soloist answers the newest poll: `status` as its API names it.
+    fn soloist_answers(app: &mut App, uri: &str, status: &str) {
+        let state = PlaybackState {
+            device: Some(app.devices[0].clone()),
+            item: Some(timed_song(uri)),
+            is_playing: status == "playing",
+            buffering: status == "buffering",
+            repeat_state: "off".into(),
+            progress_ms: Some(42_000),
+            ..Default::default()
+        };
+        app.handle_api(ApiResponse::PlaybackState {
+            seq: app.remote_poll_seq,
+            result: Ok(Some(state)),
+        });
+    }
+
+    /// Soloist reports `buffering` for a moment at every song change and seek.
+    /// The bar shows a song that plays and loads, not a paused one.
+    #[test]
+    fn a_buffering_soloist_shows_as_playing_and_pauses_at_a_press() {
+        let (ctx, mut app) = listening_on_soloist("soloist-buffering-shown");
+        soloist_answers(&mut app, "spotify:track:now", "buffering");
+        app.remote.as_mut().unwrap().received_at = Instant::now() - Duration::from_secs(3);
+        let now = app.now_playing().unwrap();
+        assert!(now.playing && now.loading);
+        assert_eq!(now.position_ms, 42_000, "nothing is heard yet");
+        assert!(
+            app.next_pass()
+                .is_some_and(|due| due <= Duration::from_millis(250)),
+            "the bar keeps following it"
+        );
+        assert!(!app.remote.as_ref().unwrap().state.is_playing);
+
+        // The press pauses, and a poll that still buffers does not undo it.
+        let _ = app.backend.take_remote_actions();
+        app.apply(Action::TogglePlay, &ctx);
+        assert_eq!(app.backend.take_remote_actions(), vec![RemoteAction::Pause]);
+        assert!(!app.now_playing().unwrap().playing);
+        soloist_answers(&mut app, "spotify:track:now", "buffering");
+        let now = app.now_playing().unwrap();
+        assert!(!now.playing && !now.loading);
+        soloist_answers(&mut app, "spotify:track:now", "paused");
+        assert!(!app.now_playing().unwrap().playing);
+
+        // Another device's report keeps its meaning.
+        soloist_answers(&mut app, "spotify:track:now", "buffering");
+        app.soloist_device_id = Some("another".into());
+        let now = app.now_playing().unwrap();
+        assert!(!now.playing && !now.loading);
+        app.backend.shutdown();
+    }
+
+    /// Plays one song on its own, as a search row does, and returns the
+    /// lookup of similar songs it asked for.
+    fn play_alone(app: &mut App, ctx: &egui::Context, uri: &str) -> u64 {
+        app.track_cache.insert(
+            util::uri_id(uri).unwrap().to_owned(),
+            match timed_song(uri) {
+                PlayableItem::Track(track) => track,
+                PlayableItem::Episode(_) => unreachable!(),
+            },
+        );
+        let _ = app.backend.take_autoplay_track_requests();
+        app.apply(
+            Action::PlayUris {
+                uris: vec![uri.into()],
+                index: 0,
+            },
+            ctx,
+        );
+        let asked = app.backend.take_autoplay_track_requests();
+        assert_eq!(asked.len(), 1, "one lookup per song");
+        assert_eq!(asked[0].1, uri);
+        asked[0].0
+    }
+
+    fn uris(ids: &[&str]) -> Vec<String> {
+        ids.iter().map(|id| format!("spotify:track:{id}")).collect()
+    }
+
+    /// The lists handed to Soloist since the last look, with their starts.
+    fn soloist_plays(app: &App) -> Vec<PlayRequest> {
+        app.backend
+            .take_remote_play_requests()
+            .into_iter()
+            .chain(app.backend.take_remote_shuffle_requests())
+            .filter_map(|request| match request {
+                ApiRequest::Remote { play, .. } => play,
+                ApiRequest::ShufflePlay { play, .. } => Some(play),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn local_loads(app: &App) -> Vec<LoadSpec> {
+        app.backend
+            .take_player_commands()
+            .into_iter()
+            .filter_map(|command| match command {
+                PlayerCommand::Load(load) => Some(load),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn listening_locally(name: &str) -> App {
+        let mut app = test_app(name);
+        app.backend.set_offline(true);
+        app.local_ready = true;
+        app.local.connected = true;
+        app
+    }
+
+    #[test]
+    fn a_lone_song_starts_with_its_similar_songs_as_one_list_on_soloist() {
+        let (ctx, mut app) = listening_on_soloist("soloist-lone-list");
+        soloist_answers(&mut app, "spotify:track:old", "playing");
+        let generation = play_alone(&mut app, &ctx, "spotify:track:seed");
+        assert!(soloist_plays(&app).is_empty(), "the list is on its way");
+
+        // The chosen song shows at once and stays, whatever still plays.
+        for _ in 0..3 {
+            let now = app.now_playing().unwrap();
+            assert_eq!(now.uri, "spotify:track:seed");
+            assert!(now.playing);
+            app.remote_poll_seq += 1;
+            soloist_answers(&mut app, "spotify:track:old", "playing");
+        }
+        assert!(
+            app.backend.take_autoplay_track_requests().is_empty(),
+            "the old song's own lookup must not replace this one"
+        );
+
+        app.on_autoplay_tracks(
+            generation,
+            "spotify:track:seed".into(),
+            Ok(uris(&["sim1", "seed", "sim2", "sim1"])),
+        );
+        let plays = soloist_plays(&app);
+        assert_eq!(plays.len(), 1);
+        assert_eq!(plays[0].uris, uris(&["seed", "sim1", "sim2"]));
+        assert_eq!(plays[0].offset_position, Some(0));
+        assert_eq!(plays[0].position_ms, 0);
+        assert_eq!(app.playing_context_uri(), None);
+
+        // Queue shows what follows from the first song on.
+        app.remote_poll_seq += 1;
+        soloist_answers(&mut app, "spotify:track:seed", "playing");
+        app.queue_seq += 1;
+        app.handle_api(ApiResponse::Queue {
+            seq: app.queue_seq,
+            result: Ok(Queue {
+                currently_playing: Some(timed_song("spotify:track:seed")),
+                queue: vec![
+                    timed_song("spotify:track:sim1"),
+                    timed_song("spotify:track:sim2"),
+                ],
+            }),
+        });
+        assert_eq!(queue_uris(&app).1, uris(&["sim1", "sim2"]));
+
+        // With similar songs behind it, Next is a plain Next: before the
+        // queue has loaded, and while it still shows the lone song's.
+        for queue in [Loadable::NotLoaded, loaded_queue("spotify:track:seed", &[])] {
+            app.queue = queue;
+            let _ = app.backend.take_remote_actions();
+            app.apply(Action::Next, &ctx);
+            assert_eq!(app.backend.take_remote_actions(), vec![RemoteAction::Next]);
+        }
+        assert!(soloist_plays(&app).is_empty());
+        assert!(
+            app.backend.take_autoplay_track_requests().is_empty(),
+            "the similar songs of this song are already playing"
+        );
+
+        // The end of the list carries on, as any list's end does.
+        app.remote_poll_seq += 1;
+        app.queue = Loadable::NotLoaded;
+        soloist_answers(&mut app, "spotify:track:sim2", "playing");
+        let asked = app.backend.take_autoplay_track_requests();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].1, "spotify:track:sim2");
+        app.on_autoplay_tracks(
+            asked[0].0,
+            "spotify:track:sim2".into(),
+            Ok(uris(&["seed", "sim3"])),
+        );
+        app.apply(Action::Next, &ctx);
+        let plays = soloist_plays(&app);
+        assert_eq!(plays.len(), 1);
+        assert_eq!(
+            plays[0].uris,
+            uris(&["sim2", "sim3"]),
+            "a song already heard in this chain does not come round again"
+        );
+        assert_eq!(plays[0].offset_position, Some(1));
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn a_lone_song_starts_with_its_similar_songs_as_one_list_locally() {
+        for shuffle in [false, true] {
+            let ctx = egui::Context::default();
+            let mut app = listening_locally("local-lone-list");
+            app.shuffle_wanted = shuffle;
+            let generation = play_alone(&mut app, &ctx, "spotify:track:seed");
+            assert!(local_loads(&app).is_empty(), "the list is on its way");
+            assert!(app.believed_playing());
+            app.on_autoplay_tracks(
+                generation,
+                "spotify:track:seed".into(),
+                Ok(uris(&["sim1", "sim2"])),
+            );
+            let commands = app.backend.take_player_commands();
+            let Some(PlayerCommand::Load(load)) = commands.first() else {
+                panic!("the list loads: {commands:?}");
+            };
+            assert_eq!(load.uris, uris(&["seed", "sim1", "sim2"]));
+            assert_eq!(load.offset_index, Some(0));
+            // Shuffle follows the load, so the chosen song is still first.
+            assert_eq!(load.shuffle, None);
+            assert_eq!(
+                commands[1..],
+                if shuffle {
+                    vec![PlayerCommand::Shuffle(true)]
+                } else {
+                    Vec::new()
+                }
+            );
+            assert_eq!(app.local_list, Some(uris(&["seed", "sim1", "sim2"])));
+
+            // Similar songs already at hand start the list without a wait.
+            app.autoplay_prefetch = Some(("spotify:track:next".into(), uris(&["sim3"])));
+            app.apply(
+                Action::PlayContext {
+                    uri: "spotify:track:next".into(),
+                    offset_uri: None,
+                    offset_index: None,
+                },
+                &ctx,
+            );
+            let loads = local_loads(&app);
+            assert_eq!(loads.len(), 1);
+            assert_eq!(loads[0].uris, uris(&["next", "sim3"]));
+            assert!(app.backend.take_autoplay_track_requests().is_empty());
+            app.backend.shutdown();
+        }
+    }
+
+    /// Starts `seed` with a similar song as one list on Soloist, unanswered.
+    fn start_held_list(app: &mut App, ctx: &egui::Context) {
+        let generation = play_alone(app, ctx, "spotify:track:seed");
+        app.on_autoplay_tracks(
+            generation,
+            "spotify:track:seed".into(),
+            Ok(uris(&["sim1"])),
+        );
+        let plays = soloist_plays(app);
+        assert_eq!(plays.len(), 1);
+        assert_eq!(plays[0].uris, uris(&["seed", "sim1"]));
+    }
+
+    fn answer_play(app: &mut App, ok: bool) {
+        app.handle_api(ApiResponse::Remote {
+            action: RemoteAction::Play,
+            result: if ok {
+                Ok(())
+            } else {
+                Err(crate::api::ApiError::Status {
+                    status: 502,
+                    message: "Bad gateway".into(),
+                })
+            },
+        });
+    }
+
+    /// The list goes through the Web API and a lone song does not. When
+    /// Spotify refuses the list, the song still plays, once.
+    #[test]
+    fn a_refused_list_starts_its_song_alone_once() {
+        let (ctx, mut app) = listening_on_soloist("soloist-list-refused");
+        start_held_list(&mut app, &ctx);
+        app.apply(Action::Seek(30_000), &ctx);
+        answer_play(&mut app, false);
+        let plays = soloist_plays(&app);
+        assert_eq!(plays.len(), 1);
+        assert_eq!(plays[0].uris, uris(&["seed"]));
+        assert_eq!(plays[0].position_ms, 30_000);
+        assert!(app.toasts.is_empty(), "nothing went wrong for the listener");
+        let now = app.now_playing().unwrap();
+        assert_eq!(now.uri, "spotify:track:seed");
+        assert!(now.playing);
+        assert_eq!(
+            app.autoplay_prefetch,
+            Some(("spotify:track:seed".into(), uris(&["sim1"]))),
+            "the similar songs still follow at its end"
+        );
+
+        // A song that cannot play alone either is an error like any other.
+        answer_play(&mut app, false);
+        assert!(soloist_plays(&app).is_empty());
+        assert_eq!(app.toasts.len(), 1);
+    }
+
+    #[test]
+    fn a_refused_list_does_not_undo_a_newer_choice() {
+        type Choice = fn(&mut App, &egui::Context);
+        let choices: [(&str, Choice); 6] = [
+            ("answered", |app, _| answer_play(app, true)),
+            ("pause", |app, ctx| app.apply(Action::TogglePlay, ctx)),
+            ("next", |app, ctx| app.apply(Action::Next, ctx)),
+            ("previous", |app, ctx| app.apply(Action::Previous, ctx)),
+            ("transfer", |app, ctx| {
+                app.apply(Action::Transfer("kitchen".into()), ctx)
+            }),
+            ("another play", |app, ctx| {
+                app.apply(
+                    Action::PlayUris {
+                        uris: uris(&["other", "more"]),
+                        index: 0,
+                    },
+                    ctx,
+                )
+            }),
+        ];
+        for (name, choose) in choices {
+            let (ctx, mut app) = listening_on_soloist("soloist-list-superseded");
+            start_held_list(&mut app, &ctx);
+            choose(&mut app, &ctx);
+            let _ = soloist_plays(&app);
+            answer_play(&mut app, false);
+            assert!(soloist_plays(&app).is_empty(), "{name}");
+        }
+    }
+
+    /// Answers name no play. One to a play sent before the list says nothing
+    /// about the list, which is still on its way.
+    #[test]
+    fn an_earlier_refusal_does_not_start_the_song_beside_its_list() {
+        let (ctx, mut app) = listening_on_soloist("soloist-earlier-refusal");
+        app.apply(
+            Action::PlayUris {
+                uris: uris(&["other", "more"]),
+                index: 0,
+            },
+            &ctx,
+        );
+        assert_eq!(soloist_plays(&app).len(), 1);
+        start_held_list(&mut app, &ctx);
+        answer_play(&mut app, false);
+        assert!(soloist_plays(&app).is_empty(), "the list may still start");
+        answer_play(&mut app, false);
+        assert_eq!(soloist_plays(&app)[0].uris, uris(&["seed"]));
+    }
+
+    fn held_wait_runs_out(app: &mut App) {
+        app.held_start.as_mut().expect("a song is held").at = Instant::now() - HELD_START_WAIT;
+    }
+
+    /// Whatever becomes of the lookup, the song plays, and plays once.
+    #[test]
+    fn a_lone_song_starts_alone_once_when_no_similar_songs_come() {
+        for outcome in ["error", "empty", "late"] {
+            for local in [false, true] {
+                let (ctx, mut app) = if local {
+                    (egui::Context::default(), listening_locally("lone-alone"))
+                } else {
+                    listening_on_soloist("lone-alone")
+                };
+                let started = |app: &App| -> Vec<Vec<String>> {
+                    let lone = |context: Option<String>, uris: Vec<String>| {
+                        context.map_or(uris, |context| vec![context])
+                    };
+                    soloist_plays(app)
+                        .into_iter()
+                        .map(|play| lone(play.context_uri, play.uris))
+                        .chain(
+                            local_loads(app)
+                                .into_iter()
+                                .map(|load| lone(load.context_uri, load.uris)),
+                        )
+                        .collect()
+                };
+                let generation = play_alone(&mut app, &ctx, "spotify:track:seed");
+                app.tick(&ctx);
+                assert!(started(&app).is_empty());
+                match outcome {
+                    "error" => app.on_autoplay_tracks(
+                        generation,
+                        "spotify:track:seed".into(),
+                        Err("offline".into()),
+                    ),
+                    "empty" => app.on_autoplay_tracks(
+                        generation,
+                        "spotify:track:seed".into(),
+                        Ok(uris(&["seed"])),
+                    ),
+                    _ => {
+                        held_wait_runs_out(&mut app);
+                        app.tick(&ctx);
+                    }
+                }
+                assert_eq!(started(&app), vec![uris(&["seed"])], "{outcome} {local}");
+                assert!(app.believed_playing());
+                assert!(
+                    app.backend.take_autoplay_track_requests().is_empty(),
+                    "the lookup that just ended is not repeated"
+                );
+
+                // The late answer is kept for the end of the song.
+                app.on_autoplay_tracks(
+                    generation,
+                    "spotify:track:seed".into(),
+                    Ok(uris(&["sim1"])),
+                );
+                app.tick(&ctx);
+                assert!(started(&app).is_empty(), "{outcome} {local}");
+                assert_eq!(
+                    app.autoplay_prefetch,
+                    (outcome == "late")
+                        .then(|| ("spotify:track:seed".to_owned(), uris(&["sim1"])))
+                );
+                app.backend.shutdown();
+            }
+        }
+    }
+
+    /// The wait ends on its own, with nothing else to wake the window.
+    #[test]
+    fn a_held_song_wakes_the_app_for_the_end_of_its_wait() {
+        let (ctx, mut app) = listening_on_soloist("lone-deadline");
+        play_alone(&mut app, &ctx, "spotify:track:seed");
+        let delays = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = delays.clone();
+        ctx.set_request_repaint_callback(move |info| seen.lock().unwrap().push(info.delay));
+        // The soonest pass a tick asks for, two thirds into the wait. egui
+        // forgets earlier requests only between passes, so each is a real one.
+        let soonest = |app: &mut App, paused: bool| {
+            let held = app.held_start.as_mut().unwrap();
+            held.paused = paused;
+            held.at = Instant::now() - HELD_START_WAIT * 2 / 3;
+            delays.lock().unwrap().clear();
+            ctx.run_ui(egui::RawInput::default(), |ui| app.tick(ui.ctx()))
+                .textures_delta
+                .clear();
+            delays.lock().unwrap().iter().min().copied()
+        };
+        // The first passes settle start-up work with passes of their own.
+        for _ in 0..3 {
+            soonest(&mut app, true);
+        }
+        let left = HELD_START_WAIT / 3;
+        assert!(soonest(&mut app, false).is_some_and(|delay| delay <= left));
+        // A paused song waits for a press, not for a time.
+        assert!(soonest(&mut app, true).is_none_or(|delay| delay > left));
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn a_held_song_stays_paused_until_play_is_pressed_again() {
+        for (before, silenced) in [("playing", true), ("paused", false)] {
+            let (ctx, mut app) = listening_on_soloist("lone-paused");
+            soloist_answers(&mut app, "spotify:track:old", before);
+            app.optimistic_playing = None;
+            let generation = play_alone(&mut app, &ctx, "spotify:track:seed");
+            let _ = app.backend.take_remote_actions();
+            app.apply(Action::TogglePlay, &ctx);
+            assert_eq!(
+                app.backend.take_remote_actions(),
+                if silenced {
+                    vec![RemoteAction::Pause]
+                } else {
+                    Vec::new()
+                }
+            );
+            app.on_autoplay_tracks(
+                generation,
+                "spotify:track:seed".into(),
+                Ok(uris(&["sim1"])),
+            );
+            app.remote_poll_seq += 1;
+            soloist_answers(&mut app, "spotify:track:old", "paused");
+            // However long the pause lasts.
+            let past = Instant::now() - PLAYBACK_HOLD - Duration::from_secs(1);
+            app.held_start.as_mut().unwrap().at = past;
+            app.intent_track.as_mut().unwrap().at = past;
+            app.optimistic_playing = None;
+            app.tick(&ctx);
+            let now = app.now_playing().unwrap();
+            assert_eq!(now.uri, "spotify:track:seed");
+            assert!(!now.playing && !now.loading);
+            assert!(soloist_plays(&app).is_empty());
+
+            app.apply(Action::TogglePlay, &ctx);
+            let plays = soloist_plays(&app);
+            assert_eq!(plays.len(), 1);
+            assert_eq!(plays[0].uris, uris(&["seed", "sim1"]));
+            assert!(app.now_playing().unwrap().playing);
+            app.backend.shutdown();
+        }
+    }
+
+    /// A pause here, then a song started on this Soloist from a phone: the
+    /// phone's choice is the newer one.
+    #[test]
+    fn a_paused_held_song_gives_way_to_playback_started_elsewhere() {
+        let (ctx, mut app) = listening_on_soloist("lone-paused-phone");
+        play_alone(&mut app, &ctx, "spotify:track:seed");
+        app.apply(Action::TogglePlay, &ctx);
+        app.held_start.as_mut().unwrap().at = Instant::now() - PLAYBACK_HOLD;
+        app.remote_poll_seq += 1;
+        soloist_answers(&mut app, "spotify:track:phone", "playing");
+        app.tick(&ctx);
+        assert_eq!(app.now_playing().unwrap().uri, "spotify:track:phone");
+        assert!(app.held_start.is_none());
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn a_newer_choice_replaces_a_held_song() {
+        for (name, action, plays, remote_action) in [
+            (
+                "play",
+                Action::PlayContext {
+                    uri: "spotify:album:other".into(),
+                    offset_uri: None,
+                    offset_index: None,
+                },
+                1,
+                None,
+            ),
+            ("next", Action::Next, 0, Some(RemoteAction::Next)),
+            (
+                "previous",
+                Action::Previous,
+                0,
+                Some(RemoteAction::Previous),
+            ),
+            ("switch", Action::Transfer("phone".into()), 0, None),
+        ] {
+            let (ctx, mut app) = listening_on_soloist("lone-replaced");
+            app.soloist_plain_list = Some(uris(&["old", "after"]));
+            soloist_answers(&mut app, "spotify:track:old", "playing");
+            let generation = play_alone(&mut app, &ctx, "spotify:track:seed");
+            let _ = app.backend.take_remote_actions();
+            app.apply(action, &ctx);
+            assert!(app.held_start.is_none(), "{name}");
+            if let Some(expected) = remote_action {
+                assert_eq!(app.backend.take_remote_actions(), vec![expected]);
+            }
+            app.on_autoplay_tracks(
+                generation,
+                "spotify:track:seed".into(),
+                Ok(uris(&["sim1"])),
+            );
+            app.tick(&ctx);
+            let started = soloist_plays(&app);
+            assert_eq!(started.len(), plays, "{name}");
+            assert!(started.iter().all(|play| play.uris.is_empty()), "{name}");
+            assert_ne!(app.now_playing().unwrap().uri, "spotify:track:seed");
+            app.backend.shutdown();
+        }
+
+        let (ctx, mut app) = listening_on_soloist("lone-signed-out");
+        play_alone(&mut app, &ctx, "spotify:track:seed");
+        app.reset_data();
+        held_nothing(&mut app, &ctx);
+
+        // Another player took over without a choice made here.
+        let (ctx, mut app) = listening_on_soloist("lone-taken-over");
+        play_alone(&mut app, &ctx, "spotify:track:seed");
+        app.selected_device = Some("phone".into());
+        held_nothing(&mut app, &ctx);
+    }
+
+    fn held_nothing(app: &mut App, ctx: &egui::Context) {
+        app.tick(ctx);
+        assert!(app.held_start.is_none());
+        assert!(soloist_plays(app).is_empty());
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn a_held_song_follows_a_seek_a_repeat_an_autoplay_change_and_queued_songs() {
+        // A seek keeps the song and its list, from the new place.
+        let (ctx, mut app) = listening_on_soloist("lone-seek");
+        let generation = play_alone(&mut app, &ctx, "spotify:track:seed");
+        app.apply(Action::Seek(30_000), &ctx);
+        assert_eq!(app.now_playing().unwrap().position_ms, 30_000);
+        app.on_autoplay_tracks(
+            generation,
+            "spotify:track:seed".into(),
+            Ok(uris(&["sim1"])),
+        );
+        let plays = soloist_plays(&app);
+        assert_eq!(plays.len(), 1);
+        assert_eq!(plays[0].uris, uris(&["seed", "sim1"]));
+        assert_eq!(plays[0].position_ms, 30_000);
+        app.backend.shutdown();
+
+        // Without Autoplay, or with Repeat on, nothing follows: start alone.
+        for repeat in [false, true] {
+            let (ctx, mut app) = listening_on_soloist("lone-settings");
+            soloist_answers(&mut app, "spotify:track:old", "playing");
+            let generation = play_alone(&mut app, &ctx, "spotify:track:seed");
+            if repeat {
+                app.apply(Action::SetRepeat(RepeatMode::Context), &ctx);
+            } else {
+                app.settings.autoplay = false;
+                app.apply(Action::SettingsChanged, &ctx);
+            }
+            app.on_autoplay_tracks(
+                generation,
+                "spotify:track:seed".into(),
+                Ok(uris(&["sim1"])),
+            );
+            app.tick(&ctx);
+            let plays = soloist_plays(&app);
+            assert_eq!(plays.len(), 1);
+            assert_eq!(plays[0].uris, uris(&["seed"]));
+            app.backend.shutdown();
+        }
+
+        // A song queued meanwhile stays, with or without something playing.
+        for playing in [false, true] {
+            let (ctx, mut app) = listening_on_soloist("lone-queue");
+            if playing {
+                soloist_answers(&mut app, "spotify:track:old", "playing");
+            }
+            let generation = play_alone(&mut app, &ctx, "spotify:track:seed");
+            app.apply(
+                Action::AddToQueue {
+                    uri: "spotify:track:queued".into(),
+                    label: "Queued".into(),
+                },
+                &ctx,
+            );
+            app.on_autoplay_tracks(
+                generation,
+                "spotify:track:seed".into(),
+                Ok(uris(&["sim1"])),
+            );
+            assert_eq!(soloist_plays(&app).len(), 1, "started once");
+            assert_eq!(app.manual_queue, uris(&["queued"]));
+            app.backend.shutdown();
+        }
+    }
+
+    #[test]
+    fn a_lone_song_is_not_held_where_no_similar_songs_follow() {
+        for case in ["autoplay off", "repeat on", "another device"] {
+            let (ctx, mut app) = listening_on_soloist("lone-not-held");
+            soloist_answers(&mut app, "spotify:track:old", "playing");
+            match case {
+                "autoplay off" => app.settings.autoplay = false,
+                "repeat on" => {
+                    app.remote.as_mut().unwrap().state.repeat_state = "context".into();
+                }
+                _ => app.selected_device = Some("phone".into()),
+            }
+            app.apply(
+                Action::PlayUris {
+                    uris: uris(&["seed"]),
+                    index: 0,
+                },
+                &ctx,
+            );
+            assert!(app.held_start.is_none(), "{case}");
+            let plays = soloist_plays(&app);
+            assert_eq!(plays.len(), 1, "{case}");
+            assert_eq!(plays[0].uris, uris(&["seed"]), "{case}");
+            app.backend.shutdown();
+        }
+    }
+
+    /// Next at the end of a song on its own, then Previous: the list handed
+    /// over holds the song just before the one it starts with. Under Shuffle
+    /// the list has no such place, so it leaves the song out.
+    #[test]
+    fn similar_songs_started_later_keep_the_way_back_to_their_song() {
+        for shuffle in [false, true] {
+            let ctx = egui::Context::default();
+            let mut app = listening_locally("lone-way-back");
+            app.shuffle_wanted = shuffle;
+            app.local_list = Some(uris(&["seed"]));
+            app.local.playback = Playback::Playing;
+            app.local.track = Some(crate::player::LocalTrack {
+                uri: "spotify:track:seed".into(),
+                duration_ms: 180_000,
+                ..Default::default()
+            });
+            app.autoplay_prefetch = Some(("spotify:track:seed".into(), uris(&["sim1", "sim2"])));
+            app.apply(Action::Next, &ctx);
+            let loads = local_loads(&app);
+            assert_eq!(loads.len(), 1);
+            if shuffle {
+                assert_eq!(loads[0].uris, uris(&["sim1", "sim2"]));
+                assert_eq!(loads[0].offset_index, Some(0));
+            } else {
+                assert_eq!(loads[0].uris, uris(&["seed", "sim1", "sim2"]));
+                assert_eq!(loads[0].offset_index, Some(1));
+            }
+            app.apply(Action::Previous, &ctx);
+            assert_eq!(
+                app.backend.take_player_commands(),
+                vec![PlayerCommand::Previous]
+            );
+            app.backend.shutdown();
+        }
+    }
+
+    #[test]
+    fn standalone_track_prefetches_and_continues_similar_songs_when_repeat_off() {
+        let (ctx, mut app) = listening_on_soloist("soloist-single-autoplay");
+        app.settings.autoplay = true;
+        let own = app.devices[0].clone();
+
+        // Playing a single searched song triggers autoplay prefetch.
+        app.play_request(PlayRequest::tracks(vec!["spotify:track:seed1".into()]), false);
+        let reqs = app.backend.take_autoplay_track_requests();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].1, "spotify:track:seed1");
+        // They are late, so the song starts alone.
+        held_wait_runs_out(&mut app);
+        app.settle_held_start();
+        assert_eq!(app.backend.take_remote_play_requests().len(), 1);
+
+        // Deliver similar songs into prefetch cache.
+        app.on_autoplay_tracks(
+            reqs[0].0,
+            "spotify:track:seed1".into(),
+            Ok(vec![
+                "spotify:track:sim1".into(),
+                "spotify:track:sim2".into(),
+            ]),
+        );
+        assert!(app.autoplay_prefetch.is_some());
+
+        // Track is live on Soloist with repeat off and no upcoming queue.
+        app.optimistic_playing = None;
+        app.remote = Some(RemoteSnapshot {
+            state: PlaybackState {
+                device: Some(own),
+                item: Some(queued_song("spotify:track:seed1")),
+                is_playing: true,
+                repeat_state: "off".into(),
+                progress_ms: Some(90_000),
+                ..Default::default()
+            },
+            received_at: Instant::now(),
+        });
+
+        // Pressing Next immediately launches the prefetched similar songs.
+        app.apply(Action::Next, &ctx);
+        let play_reqs = app.backend.take_remote_play_requests();
+        assert!(matches!(
+            play_reqs.as_slice(),
+            [ApiRequest::Remote { play: Some(req), .. }]
+                if req.uris
+                    == [
+                        "spotify:track:seed1",
+                        "spotify:track:sim1",
+                        "spotify:track:sim2"
+                    ]
+                    && req.offset_position == Some(1)
+        ));
+
+        // Repeat Track must NOT launch autoplay on Next.
+        app.autoplay_prefetch = Some((
+            "spotify:track:sim1".into(),
+            vec!["spotify:track:sim3".into()],
+        ));
+        app.remote.as_mut().unwrap().state.item = Some(queued_song("spotify:track:sim1"));
+        app.remote.as_mut().unwrap().state.repeat_state = "track".into();
+        app.apply(Action::Next, &ctx);
+        assert!(app.backend.take_remote_play_requests().is_empty());
+
+        // Built-in player ending a standalone track starts prefetched similar songs immediately.
+        let mut local_app = headless_app();
+        local_app.local_ready = true;
+        local_app.local.connected = true;
+        local_app.settings.autoplay = true;
+        local_app.local_list = Some(vec!["spotify:track:local_seed".into()]);
+        local_app.autoplay_prefetch = Some((
+            "spotify:track:local_seed".into(),
+            vec![
+                "spotify:track:local_sim1".into(),
+                "spotify:track:local_sim2".into(),
+            ],
+        ));
+        local_app.local.playback = Playback::Playing;
+        local_app.local.position_at = None;
+        local_app.local.position_ms = 179_000;
+        local_app.local.track = Some(crate::player::LocalTrack {
+            uri: "spotify:track:local_seed".into(),
+            duration_ms: 180_000,
+            ..Default::default()
+        });
+        let _ = local_app.backend.take_player_commands();
+        local_app.handle_local(LocalState {
+            connected: true,
+            playback: Playback::Stopped,
+            ..Default::default()
+        });
+        let cmds = local_app.backend.take_player_commands();
+        assert!(matches!(
+            cmds.as_slice(),
+            [PlayerCommand::Load(spec)]
+                if spec.uris
+                    == [
+                        "spotify:track:local_seed",
+                        "spotify:track:local_sim1",
+                        "spotify:track:local_sim2"
+                    ]
+                    && spec.offset_index == Some(1)
+        ));
+
+        // Shuffled multi-track autoplay list still chains when its final shuffled
+        // song (not list.last()) ends with Repeat Off.
+        local_app.local_list = Some(vec![
+            "spotify:track:shuf1".into(),
+            "spotify:track:shuf2".into(),
+        ]);
+        local_app.autoplay_prefetch = Some((
+            "spotify:track:shuf1".into(),
+            vec!["spotify:track:shuf3".into(), "spotify:track:shuf4".into()],
+        ));
+        local_app.local.shuffle = true;
+        local_app.local.repeat = RepeatMode::Off;
+        local_app.local.playback = Playback::Playing;
+        local_app.local.position_at = None;
+        local_app.local.position_ms = 179_000;
+        local_app.local.track = Some(crate::player::LocalTrack {
+            uri: "spotify:track:shuf1".into(),
+            duration_ms: 180_000,
+            ..Default::default()
+        });
+        let _ = local_app.backend.take_player_commands();
+        local_app.handle_local(LocalState {
+            connected: true,
+            shuffle: true,
+            playback: Playback::Stopped,
+            ..Default::default()
+        });
+        let cmds = local_app.backend.take_player_commands();
+        assert!(matches!(
+            cmds.as_slice(),
+            [PlayerCommand::Load(spec), ..]
+                if spec.uris == ["spotify:track:shuf3", "spotify:track:shuf4"]
+        ));
+        local_app.backend.shutdown();
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn monolith_theme_applies_sharp_studio_geometry_and_new_themes_work() {
+        let mut app = test_app("new-themes-sharp");
+        let ctx = egui::Context::default();
+
+        app.apply(Action::SetTheme(ThemeChoice::Monolith), &ctx);
+        assert_eq!(app.palette, Palette::monolith());
+        assert!(app.palette.sharp);
+        assert!(app.palette.dark);
+        assert!(!app.palette.glass);
+        assert_eq!(app.palette.corner(theme::FLOATING_RADIUS), 6);
+        assert_eq!(app.palette.corner(theme::RADIUS), 5);
+        assert_eq!(app.palette.pill_radius(32.0), 4.0);
+        let style = ctx.global_style();
+        assert_eq!(style.visuals.window_corner_radius, egui::CornerRadius::same(6));
+        assert_eq!(
+            style.visuals.widgets.inactive.corner_radius,
+            egui::CornerRadius::same(4)
+        );
+        // Base egui widgets stay borderless so popups/sliders render cleanly.
+        assert_eq!(style.visuals.widgets.inactive.bg_stroke, egui::Stroke::NONE);
+
+        for (choice, expected) in [
+            (ThemeChoice::Graphite, Palette::graphite()),
+            (ThemeChoice::Abyss, Palette::abyss()),
+        ] {
+            app.apply(Action::SetTheme(choice), &ctx);
+            assert_eq!(app.palette, expected);
+            assert!(!app.palette.sharp);
+            assert!(app.palette.dark);
+            assert!(!app.palette.glass);
+        }
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn play_stats_cache_invalidates_when_new_play_recorded() {
+        let mut app = headless_app();
+        let today = jiff::civil::date(2026, 12, 23);
+        assert_eq!(app.today_play_stats(today), (0, 0));
+        let ts: jiff::Timestamp = "2026-12-23T10:00:00Z".parse().unwrap();
+        let track = Track {
+            uri: "spotify:track:cached1".into(),
+            duration_ms: 180_000,
+            ..Default::default()
+        };
+        app.plays.record(track, ts);
+        app.rebuild_recents();
+        assert_eq!(app.today_play_stats(today), (1, 180_000));
+        assert_eq!(app.week_play_stats(today), (1, 180_000));
+        app.backend.shutdown();
+    }
+
+    /// A three-minute song played at `at`, as Spotify or this app notes it.
+    fn heard(id: &str, at: &str) -> crate::api::models::PlayHistory {
+        crate::api::models::PlayHistory {
+            track: Track {
+                uri: format!("spotify:track:{id}"),
+                name: id.into(),
+                duration_ms: 180_000,
+                ..Default::default()
+            },
+            played_at: Some(at.into()),
+            context: None,
+        }
+    }
+
+    /// Spotify's answer with its newest plays, for Home or the Recents tab.
+    fn spotify_reports(
+        app: &mut App,
+        who: RecentsFor,
+        items: Vec<crate::api::models::PlayHistory>,
+    ) {
+        app.handle_api(ApiResponse::RecentlyPlayed {
+            generation: match who {
+                RecentsFor::Home => app.home.generation,
+                RecentsFor::Panel => app.recents_generation,
+            },
+            who,
+            limit: HOME_RECENTS,
+            result: Ok(crate::api::models::CursorPage {
+                items,
+                ..Default::default()
+            }),
+        });
+    }
+
+    /// A song skipped elsewhere is in Spotify's report but counts nowhere,
+    /// and reading the same report for the Recents tab changes no number.
+    #[test]
+    fn skipped_reports_do_not_count_and_the_recents_load_changes_no_number() {
+        let mut app = listener_app();
+        let today = jiff::civil::date(2026, 12, 23);
+        let here = heard("here", "2026-12-23T10:30:00Z");
+        app.plays
+            .record(here.track, here.played_at.unwrap().parse().unwrap());
+        app.rebuild_recents();
+        let reports = vec![
+            heard("after", "2026-12-23T10:10:05Z"),
+            heard("skipped", "2026-12-23T10:06:05Z"),
+            heard("phone", "2026-12-23T10:06:00Z"),
+            heard("phone", "2026-12-23T10:00:00Z"),
+            heard("yesterday", "2026-12-22T10:00:00Z"),
+        ];
+        let numbers = |app: &App| {
+            (
+                app.today_play_stats(today),
+                app.yesterday_play_stats(today),
+                app.week_play_stats(today),
+                ["here", "after", "skipped", "phone", "yesterday"]
+                    .map(|id| app.track_play_count(&format!("spotify:track:{id}"))),
+                app.local_top_tracks(TopPeriod::Today, today)
+                    .iter()
+                    .map(|track| track.name.clone())
+                    .collect::<Vec<_>>(),
+            )
+        };
+
+        spotify_reports(&mut app, RecentsFor::Home, reports.clone());
+        let on_home = numbers(&app);
+        assert_eq!(on_home.0, (4, 720_000));
+        assert_eq!(on_home.1, (1, 180_000));
+        assert_eq!(on_home.2, (5, 900_000));
+        assert_eq!(on_home.3, [1, 1, 0, 2, 1]);
+        assert_eq!(on_home.4, ["phone", "here", "after"]);
+
+        spotify_reports(&mut app, RecentsFor::Panel, reports);
+        assert_eq!(numbers(&app), on_home);
+        assert_eq!(app.counted_plays().len(), 5);
+        assert_eq!(app.recents_view.len(), 6, "the Recents tab lists every play");
+    }
+
+    /// Home's cached plays count as soon as they are shown.
+    #[test]
+    fn plays_from_the_home_cache_count() {
+        let mut app = listener_app();
+        app.receive_account_caches(
+            "alice",
+            7,
+            None,
+            Some(HomeSnapshot {
+                recently_played: Some(vec![heard("cached", "2026-12-23T10:00:00Z")]),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(app.track_play_count("spotify:track:cached"), 1);
+    }
+
+    /// Spotify's reports are the account's: the next one starts without them,
+    /// and an answer still on its way is not taken.
+    #[test]
+    fn signing_out_drops_the_plays_spotify_reported() {
+        let mut app = listener_app();
+        let late = app.recents_generation;
+        spotify_reports(
+            &mut app,
+            RecentsFor::Panel,
+            vec![heard("theirs", "2026-12-23T10:00:00Z")],
+        );
+        assert_eq!(app.counted_plays().len(), 1);
+        app.reset_data();
+        assert!(app.counted_plays().is_empty());
+        assert!(app.recents_view.is_empty());
+        app.handle_api(ApiResponse::RecentlyPlayed {
+            who: RecentsFor::Panel,
+            generation: late,
+            limit: HOME_RECENTS,
+            result: Ok(crate::api::models::CursorPage {
+                items: vec![heard("theirs", "2026-12-23T10:00:00Z")],
+                ..Default::default()
+            }),
+        });
+        assert!(app.counted_plays().is_empty());
+    }
+
+    /// The count beside a top song covers the period the list ranks: 66 plays
+    /// in all are not 66 plays in the last four weeks.
+    #[test]
+    fn a_top_song_counts_the_plays_of_its_period() {
+        let mut app = headless_app();
+        let today = jiff::civil::date(2026, 12, 23);
+        let uri = "spotify:track:loved";
+        let plays = |count, at| std::iter::repeat_n(heard("loved", at), count);
+        app.set_counted_plays(
+            plays(2, "2026-12-23T10:00:00Z")
+                .chain(plays(1, "2026-11-26T10:00:00Z"))
+                .chain(plays(3, "2026-11-25T10:00:00Z"))
+                .chain(plays(10, "2026-06-23T10:00:00Z"))
+                .chain(plays(50, "2026-06-22T10:00:00Z"))
+                .collect(),
+        );
+        for (period, expected) in [
+            (TopPeriod::Today, 2),
+            (TopPeriod::ShortTerm, 3),
+            (TopPeriod::MediumTerm, 16),
+            (TopPeriod::LongTerm, 66),
+        ] {
+            assert_eq!(
+                app.period_play_count(uri, period, today),
+                expected,
+                "{period:?}"
+            );
+        }
+
+        // Through the rows' own entry, whose day is the real one.
+        let now = jiff::Timestamp::now().to_string();
+        app.set_counted_plays(
+            plays(2, now.as_str())
+                .chain(plays(64, "2020-01-01T10:00:00Z"))
+                .collect(),
+        );
+        for (period, expected) in [
+            (TopPeriod::ShortTerm, 2),
+            (TopPeriod::MediumTerm, 2),
+            (TopPeriod::LongTerm, 66),
+        ] {
+            app.home.top_period = period;
+            assert_eq!(app.top_track_play_count(uri), expected, "{period:?}");
+        }
+        app.backend.shutdown();
+    }
+
+    /// Counts are kept between frames, but not past a new play or midnight.
+    #[test]
+    fn play_counts_follow_a_new_play_and_a_new_day() {
+        let mut app = headless_app();
+        let today = jiff::civil::date(2026, 12, 23);
+        let tomorrow = jiff::civil::date(2026, 12, 24);
+        let uri = "spotify:track:loop";
+        for (at, expected) in [("2026-12-23T10:00:00Z", 1), ("2026-12-23T10:05:00Z", 2)] {
+            app.plays
+                .record(heard("loop", at).track, at.parse().unwrap());
+            app.rebuild_recents();
+            assert_eq!(
+                app.period_play_count(uri, TopPeriod::Today, today),
+                expected
+            );
+            assert_eq!(app.today_play_stats(today).0, expected);
+        }
+        assert_eq!(app.period_play_count(uri, TopPeriod::Today, tomorrow), 0);
+        assert_eq!(app.today_play_stats(tomorrow).0, 0);
+        assert_eq!(app.yesterday_play_stats(tomorrow).0, 2);
+        assert_eq!(
+            app.period_play_count(uri, TopPeriod::Yesterday, tomorrow),
+            2
+        );
         app.backend.shutdown();
     }
 

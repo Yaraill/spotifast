@@ -4,12 +4,11 @@ use std::sync::Arc;
 
 use egui::{CornerRadius, Rect, Sense, Vec2, pos2, vec2};
 
-use crate::api::models::PlayHistory;
 use crate::app::App;
 use crate::history::{
     DayBucket, ListeningSummary, RankedAlbum, RankedArtist, RankedTrack, StatsPeriod,
-    daily_breakdown_week_in, listening_summary_in, previous_week_bounds, top_albums_in,
-    top_artists_in, top_tracks_with_counts_in, week_bounds_monday,
+    daily_breakdown_week_in, listening_summary_in, top_albums_in, top_artists_in,
+    top_tracks_with_counts_in, week_bounds_monday,
 };
 use crate::i18n::{gettext, pgettext};
 use crate::model::{Action, Page, RowContext};
@@ -48,16 +47,6 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             });
         }
     });
-    let local_fallback: Vec<PlayHistory>;
-    let plays: &[PlayHistory] = if !app.recents_view.is_empty() {
-        &app.recents_view
-    } else if !app.plays.plays().is_empty() {
-        local_fallback = app.plays.plays().to_vec();
-        &local_fallback
-    } else {
-        &[]
-    };
-
     ui.add_space(4.0);
     ui.horizontal(|ui| {
         theme::text(
@@ -66,7 +55,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             theme::regular(13.5),
             palette.secondary,
         );
-        if let Some(date) = crate::history::earliest_play_date_in(plays) {
+        if let Some(date) = crate::history::earliest_play_date_in(app.counted_plays()) {
             let date_text = format_history_since_date(locale, date);
             let badge =
                 gettext(locale, "Spotifast history since {date}").replace("{date}", &date_text);
@@ -85,7 +74,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                         palette.outline
                     },
                 ))
-                .corner_radius(CornerRadius::same(12))
+                .corner_radius(palette.pill_radius(24.0))
                 .inner_margin(egui::Margin::symmetric(8, 4))
                 .show(ui, |ui| {
                     theme::text(
@@ -113,6 +102,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
     ui.add_space(14.0);
 
+    let plays = app.counted_plays();
     let summary = listening_summary_in(plays, app.stats_period, today);
     let range = app.stats_period.date_range(today);
 
@@ -130,12 +120,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     kpi_grid(ui, &palette, locale, &summary);
     ui.add_space(14.0);
 
-    let week_anchor = if app.stats_period == StatsPeriod::LastWeek {
-        previous_week_bounds(today).0
-    } else {
-        today
-    };
-    let week_buckets = daily_breakdown_week_in(plays, week_anchor);
+    let week_buckets = daily_breakdown_week_in(plays, chart_day(app.stats_period, today));
     weekly_chart_card(ui, &palette, locale, &week_buckets, today);
     ui.add_space(14.0);
 
@@ -158,6 +143,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     ui.add_space(16.0);
 
     top_tracks_section(app, ui, &tracks);
+}
+
+/// A day of the week the weekly chart shows: the one the period ends in.
+fn chart_day(period: StatsPeriod, today: jiff::civil::Date) -> jiff::civil::Date {
+    period.date_range(today).map_or(today, |(_, end)| end)
 }
 
 fn period_range_label(
@@ -186,26 +176,8 @@ fn period_range_label(
     }
 }
 
-fn format_date_short(locale: crate::i18n::Locale, date: jiff::civil::Date) -> String {
-    let month = match date.month() {
-        1 => gettext(locale, "Jan"),
-        2 => gettext(locale, "Feb"),
-        3 => gettext(locale, "Mar"),
-        4 => gettext(locale, "Apr"),
-        5 => gettext(locale, "May"),
-        6 => gettext(locale, "Jun"),
-        7 => gettext(locale, "Jul"),
-        8 => gettext(locale, "Aug"),
-        9 => gettext(locale, "Sep"),
-        10 => gettext(locale, "Oct"),
-        11 => gettext(locale, "Nov"),
-        _ => gettext(locale, "Dec"),
-    };
-    format!("{} {}", date.day(), month)
-}
-
-fn format_history_since_date(locale: crate::i18n::Locale, date: jiff::civil::Date) -> String {
-    let month = match date.month() {
+fn month_short(locale: crate::i18n::Locale, month: i8) -> std::borrow::Cow<'static, str> {
+    match month {
         1 => pgettext(locale, "month", "Jan"),
         2 => pgettext(locale, "month", "Feb"),
         3 => pgettext(locale, "month", "Mar"),
@@ -218,8 +190,15 @@ fn format_history_since_date(locale: crate::i18n::Locale, date: jiff::civil::Dat
         10 => pgettext(locale, "month", "Oct"),
         11 => pgettext(locale, "month", "Nov"),
         _ => pgettext(locale, "month", "Dec"),
-    };
-    format!("{} {} {}", date.day(), month, date.year())
+    }
+}
+
+fn format_date_short(locale: crate::i18n::Locale, date: jiff::civil::Date) -> String {
+    format!("{} {}", date.day(), month_short(locale, date.month()))
+}
+
+fn format_history_since_date(locale: crate::i18n::Locale, date: jiff::civil::Date) -> String {
+    format!("{} {}", format_date_short(locale, date), date.year())
 }
 
 fn weekday_short(locale: crate::i18n::Locale, idx: u8) -> std::borrow::Cow<'static, str> {
@@ -234,6 +213,18 @@ fn weekday_short(locale: crate::i18n::Locale, idx: u8) -> std::borrow::Cow<'stat
     }
 }
 
+/// How the listening time compares with the period before.
+fn delta_label(locale: crate::i18n::Locale, total_ms: u64, prev_ms: u64) -> String {
+    let diff = ((total_ms as f64 - prev_ms as f64) / prev_ms as f64 * 100.0).round() as i64;
+    let sign = if diff >= 0 { "+" } else { "-" };
+    let diff = diff.unsigned_abs();
+    // Where a language writes the percent sign first, as Turkish does, the
+    // plus or minus still comes before both.
+    gettext(locale, "{delta}% vs previous")
+        .replace("%{delta}", &format!("{sign}%{diff}"))
+        .replace("{delta}", &format!("{sign}{diff}"))
+}
+
 fn kpi_grid(
     ui: &mut egui::Ui,
     palette: &theme::Palette,
@@ -246,12 +237,7 @@ fn kpi_grid(
         gettext(locale, "0 min").into_owned()
     };
     let delta_sub = match summary.prev_total_ms {
-        Some(prev) if prev > 0 => {
-            let diff =
-                ((summary.total_ms as f64 - prev as f64) / prev as f64 * 100.0).round() as i64;
-            let sign = if diff >= 0 { "+" } else { "" };
-            gettext(locale, "{delta}% vs previous").replace("{delta}", &format!("{sign}{diff}"))
-        }
+        Some(prev) if prev > 0 => delta_label(locale, summary.total_ms, prev),
         _ => gettext(locale, "Local history").into_owned(),
     };
 
@@ -309,14 +295,17 @@ fn kpi_grid(
     };
     let card_w = ((w - gap * (cols as f32 - 1.0)) / cols as f32).max(140.0);
 
-    for chunk in cards.chunks(cols) {
+    for (row, chunk) in cards.chunks(cols).enumerate() {
+        if row > 0 {
+            ui.add_space(gap);
+        }
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
             for (icon, title, value, sub) in chunk {
                 egui::Frame::new()
                     .fill(palette.surface)
                     .stroke(egui::Stroke::new(1.0, palette.outline))
-                    .corner_radius(CornerRadius::same(theme::FLOATING_RADIUS))
+                    .corner_radius(CornerRadius::same(palette.corner(theme::FLOATING_RADIUS)))
                     .inner_margin(egui::Margin::same(14))
                     .show(ui, |ui| {
                         ui.set_min_width((card_w - 30.0).max(100.0));
@@ -338,8 +327,34 @@ fn kpi_grid(
                     });
             }
         });
-        ui.add_space(gap);
     }
+}
+
+/// The time above a bar, at most `width` wide: with seconds if that fits,
+/// without if not, and on two lines if it is still too wide.
+fn bar_label(
+    painter: &egui::Painter,
+    locale: crate::i18n::Locale,
+    duration_ms: u64,
+    width: f32,
+) -> Arc<egui::Galley> {
+    let font = theme::medium(10.5);
+    let color = egui::Color32::PLACEHOLDER;
+    let full = painter.layout_no_wrap(
+        crate::util::format_total_ms(locale, duration_ms),
+        font.clone(),
+        color,
+    );
+    if full.size().x <= width {
+        return full;
+    }
+    let text = crate::util::format_episode_ms(locale, u32::try_from(duration_ms).unwrap_or(u32::MAX));
+    let short = painter.layout_no_wrap(text.clone(), font.clone(), color);
+    if short.size().x <= width {
+        return short;
+    }
+    // Just over half, so the hours and the minutes get a line each.
+    painter.layout(text, font, color, (short.size().x * 0.6).min(width))
 }
 
 fn weekly_chart_card(
@@ -353,7 +368,7 @@ fn weekly_chart_card(
     egui::Frame::new()
         .fill(palette.surface)
         .stroke(egui::Stroke::new(1.0, palette.outline))
-        .corner_radius(CornerRadius::same(theme::FLOATING_RADIUS))
+        .corner_radius(CornerRadius::same(palette.corner(theme::FLOATING_RADIUS)))
         .inner_margin(egui::Margin::same(16))
         .show(ui, |ui| {
             ui.set_width((w - 34.0).max(200.0));
@@ -378,10 +393,21 @@ fn weekly_chart_card(
             let gap = 10.0;
             let bar_col_w = ((inner_w - gap * 6.0) / 7.0).max(24.0);
             let chart_h = 112.0;
+            let labels = buckets.each_ref().map(|bucket| {
+                (bucket.plays > 0).then(|| {
+                    bar_label(ui.painter(), locale, bucket.duration_ms, bar_col_w + gap * 0.5)
+                })
+            });
+            let label_h = labels
+                .iter()
+                .flatten()
+                .map(|label| label.size().y)
+                .fold(0.0, f32::max);
+            let max_bar_h = chart_h - (label_h + 4.0).max(18.0);
 
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
-                for bucket in buckets {
+                for (bucket, label) in buckets.iter().zip(labels) {
                     let (col_rect, resp) =
                         ui.allocate_exact_size(vec2(bar_col_w, chart_h + 24.0), Sense::hover());
                     if ui.is_rect_visible(col_rect) {
@@ -391,7 +417,6 @@ fn weekly_chart_card(
                         } else {
                             (bucket.duration_ms as f32 / max_ms as f32).clamp(0.08, 1.0)
                         };
-                        let max_bar_h = chart_h - 18.0;
                         let bar_h =
                             (max_bar_h * frac).max(if bucket.plays > 0 { 6.0 } else { 3.0 });
                         let bar_w = (bar_col_w * 0.56).clamp(14.0, 36.0);
@@ -434,24 +459,17 @@ fn weekly_chart_card(
                         ui.painter()
                             .rect_filled(bar_rect, CornerRadius::same(6), fill);
 
-                        if bucket.plays > 0 {
-                            let label = crate::util::format_total_ms(locale, bucket.duration_ms);
-                            let galley = ui.painter().layout_no_wrap(
-                                label,
-                                theme::medium(10.5),
-                                if resp.hovered() {
-                                    palette.text
-                                } else {
-                                    palette.secondary
-                                },
+                        if let Some(label) = label {
+                            let pos = pos2(
+                                col_rect.center().x - label.size().x / 2.0,
+                                bar_rect.top() - 2.0 - label.size().y,
                             );
-                            if resp.hovered() || galley.size().x <= bar_col_w + gap * 0.5 {
-                                let pos = pos2(
-                                    col_rect.center().x - galley.size().x / 2.0,
-                                    bar_rect.top() - 8.0 - galley.size().y / 2.0,
-                                );
-                                ui.painter().galley(pos, galley, palette.secondary);
-                            }
+                            let color = if resp.hovered() {
+                                palette.text
+                            } else {
+                                palette.secondary
+                            };
+                            ui.painter().galley(pos, label, color);
                         }
                         let day_color = if is_today {
                             palette.accent
@@ -525,7 +543,7 @@ fn top_artists_card(app: &mut App, ui: &mut egui::Ui, width: f32, artists: &[Ran
     egui::Frame::new()
         .fill(palette.surface)
         .stroke(egui::Stroke::new(1.0, palette.outline))
-        .corner_radius(CornerRadius::same(theme::FLOATING_RADIUS))
+        .corner_radius(CornerRadius::same(palette.corner(theme::FLOATING_RADIUS)))
         .inner_margin(egui::Margin::same(14))
         .show(ui, |ui| {
             ui.set_width((width - 30.0).max(160.0));
@@ -552,7 +570,7 @@ fn top_artists_card(app: &mut App, ui: &mut egui::Ui, width: f32, artists: &[Ran
                     if artist.id.is_some() && resp.hovered() {
                         ui.painter().rect_filled(
                             rect,
-                            CornerRadius::same(8),
+                            CornerRadius::same(palette.corner(8)),
                             palette.surface_hover.gamma_multiply(0.75),
                         );
                     }
@@ -590,7 +608,7 @@ fn top_artists_card(app: &mut App, ui: &mut egui::Ui, width: f32, artists: &[Ran
                         pos2(avatar.right() + 10.0, rect.top() + 4.0),
                         pos2(rect.right() - 46.0, rect.bottom() - 4.0),
                     );
-                    crate::bidi::paint_line(
+                    super::home::paint_elided(
                         &ui.painter().with_clip_rect(tr),
                         tr.left(),
                         tr.right(),
@@ -599,7 +617,7 @@ fn top_artists_card(app: &mut App, ui: &mut egui::Ui, width: f32, artists: &[Ran
                         theme::medium(13.0),
                         palette.text,
                     );
-                    crate::bidi::paint_line(
+                    super::home::paint_elided(
                         &ui.painter().with_clip_rect(tr),
                         tr.left(),
                         tr.right(),
@@ -649,7 +667,7 @@ fn time_of_day_card(
     egui::Frame::new()
         .fill(palette.surface)
         .stroke(egui::Stroke::new(1.0, palette.outline))
-        .corner_radius(CornerRadius::same(theme::FLOATING_RADIUS))
+        .corner_radius(CornerRadius::same(palette.corner(theme::FLOATING_RADIUS)))
         .inner_margin(egui::Margin::same(14))
         .show(ui, |ui| {
             ui.set_width((width - 30.0).max(160.0));
@@ -661,7 +679,7 @@ fn time_of_day_card(
             );
             ui.add_space(10.0);
             for (index, (label, &count)) in labels.iter().zip(buckets.iter()).enumerate() {
-                let pct = (count * 100).checked_div(total).unwrap_or(0) as u32;
+                let pct = (count * 100 + total / 2).checked_div(total).unwrap_or(0) as u32;
                 ui.horizontal(|ui| {
                     theme::text(ui, label.as_ref(), theme::regular(12.5), palette.text);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -705,7 +723,7 @@ fn top_albums_card(app: &mut App, ui: &mut egui::Ui, width: f32, albums: &[Ranke
     egui::Frame::new()
         .fill(palette.surface)
         .stroke(egui::Stroke::new(1.0, palette.outline))
-        .corner_radius(CornerRadius::same(theme::FLOATING_RADIUS))
+        .corner_radius(CornerRadius::same(palette.corner(theme::FLOATING_RADIUS)))
         .inner_margin(egui::Margin::same(14))
         .show(ui, |ui| {
             ui.set_width((width - 30.0).max(160.0));
@@ -735,7 +753,7 @@ fn top_albums_card(app: &mut App, ui: &mut egui::Ui, width: f32, albums: &[Ranke
                     if clickable && resp.hovered() {
                         ui.painter().rect_filled(
                             rect,
-                            CornerRadius::same(8),
+                            CornerRadius::same(palette.corner(8)),
                             palette.surface_hover.gamma_multiply(0.75),
                         );
                     }
@@ -756,7 +774,7 @@ fn top_albums_card(app: &mut App, ui: &mut egui::Ui, width: f32, albums: &[Ranke
                         pos2(cover.right() + 10.0, rect.top() + 2.0),
                         pos2(rect.right() - 46.0, rect.bottom() - 2.0),
                     );
-                    crate::bidi::paint_line(
+                    super::home::paint_elided(
                         &ui.painter().with_clip_rect(tr),
                         tr.left(),
                         tr.right(),
@@ -765,7 +783,7 @@ fn top_albums_card(app: &mut App, ui: &mut egui::Ui, width: f32, albums: &[Ranke
                         theme::medium(12.5),
                         palette.text,
                     );
-                    crate::bidi::paint_line(
+                    super::home::paint_elided(
                         &ui.painter().with_clip_rect(tr),
                         tr.left(),
                         tr.right(),
@@ -854,7 +872,7 @@ fn top_tracks_section(app: &mut App, ui: &mut egui::Ui, ranked: &[RankedTrack]) 
             if resp.hovered() {
                 ui.painter().rect_filled(
                     rect,
-                    CornerRadius::same(8),
+                    CornerRadius::same(palette.corner(8)),
                     palette.surface_hover.gamma_multiply(0.75),
                 );
             }
@@ -895,7 +913,7 @@ fn top_tracks_section(app: &mut App, ui: &mut egui::Ui, ranked: &[RankedTrack]) 
                 pos2(cover.right() + 10.0, rect.top() + 4.0),
                 pos2(rect.right() - 104.0, rect.bottom() - 4.0),
             );
-            crate::bidi::paint_line(
+            super::home::paint_elided(
                 &ui.painter().with_clip_rect(tr),
                 tr.left(),
                 tr.right(),
@@ -908,7 +926,7 @@ fn top_tracks_section(app: &mut App, ui: &mut egui::Ui, ranked: &[RankedTrack]) 
                     palette.text
                 },
             );
-            crate::bidi::paint_line(
+            super::home::paint_elided(
                 &ui.painter().with_clip_rect(tr),
                 tr.left(),
                 tr.right(),
@@ -951,5 +969,144 @@ fn top_tracks_section(app: &mut App, ui: &mut egui::Ui, ranked: &[RankedTrack]) 
                     None,
                 );
             });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::Locale;
+    use jiff::civil::date;
+
+    fn locale(tag: &str) -> Locale {
+        Locale::from_tag(tag).unwrap()
+    }
+
+    /// On a Monday, yesterday belongs to the week before.
+    #[test]
+    fn the_chart_shows_the_week_of_the_period() {
+        let monday = date(2026, 12, 21);
+        let week = |period| week_bounds_monday(chart_day(period, monday)).0;
+        let before = date(2026, 12, 14);
+        assert_eq!(week(StatsPeriod::Yesterday), before);
+        assert_eq!(week(StatsPeriod::LastWeek), before);
+        for period in [
+            StatsPeriod::Today,
+            StatsPeriod::ThisWeek,
+            StatsPeriod::Last4Weeks,
+            StatsPeriod::AllTime,
+        ] {
+            assert_eq!(week(period), monday, "{period:?}");
+        }
+        let tuesday = date(2026, 12, 22);
+        let yesterday = chart_day(StatsPeriod::Yesterday, tuesday);
+        assert_eq!(week_bounds_monday(yesterday).0, monday);
+    }
+
+    /// The plus or minus comes before the number, and before a percent sign
+    /// that does.
+    #[test]
+    fn a_change_reads_as_a_signed_percentage() {
+        let (tr, en) = (locale("tr"), locale("en"));
+        assert_eq!(delta_label(tr, 112, 100), "önceki döneme göre +%12");
+        assert_eq!(delta_label(tr, 88, 100), "önceki döneme göre -%12");
+        assert_eq!(delta_label(en, 112, 100), "+12% vs previous");
+        assert_eq!(delta_label(en, 88, 100), "-12% vs previous");
+        assert_eq!(delta_label(en, 100, 100), "+0% vs previous");
+    }
+
+    #[test]
+    fn the_period_names_months_in_the_listener_s_language() {
+        let range = |tag| period_range_label(locale(tag), StatsPeriod::ThisWeek, date(2026, 12, 24));
+        assert_eq!(range("tr"), "21 Ara – 27 Ara");
+        assert_eq!(range("en"), "21 Dec – 27 Dec");
+    }
+
+    /// Every bar has its time above it, clear of the ones beside it and of
+    /// the heading, however narrow the page and long the words.
+    #[cfg(feature = "demo")]
+    #[test]
+    fn every_bar_keeps_its_time() {
+        use crate::ui::home::painted;
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let palette = theme::Palette::dark();
+        theme::apply(&ctx, &palette);
+        let monday = date(2026, 12, 21);
+        let minutes = [768, 767, 766, 38, 768, 59, 1];
+        let buckets: [DayBucket; 7] = std::array::from_fn(|index| DayBucket {
+            date: monday
+                .checked_add(jiff::Span::new().days(index as i64))
+                .unwrap(),
+            weekday_idx: index as u8,
+            plays: 1,
+            duration_ms: minutes[index] * 60_000 + 59_000,
+        });
+        for tag in ["en", "tr", "ru", "de-DE", "pl", "ja"] {
+            for width in [380.0_f32, 453.0, 600.0, 930.0] {
+                let texts = painted::texts(&ctx, width, |ui| {
+                    weekly_chart_card(ui, &palette, locale(tag), &buckets, monday);
+                });
+                // A heading, seven times and seven days.
+                assert_eq!(texts.len(), 15, "{tag} {width}");
+                for (index, text) in texts.iter().enumerate() {
+                    for other in &texts[index + 1..] {
+                        assert!(
+                            !text.rect.shrink(0.5).intersects(other.rect.shrink(0.5)),
+                            "{tag} {width}: {:?} {:?} meets {:?} {:?}",
+                            text.text,
+                            text.rect,
+                            other.text,
+                            other.rect
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Long names end in an ellipsis, in one column and in two.
+    #[cfg(feature = "demo")]
+    #[test]
+    fn the_rankings_cut_no_text_short() {
+        use crate::api::models::{Album, ArtistRef, PlayHistory, Track};
+        use crate::ui::home::painted;
+        let (mut app, root) = painted::demo_app("stats-text");
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        theme::apply(&ctx, &app.palette);
+        let long = "The Extraordinarily Long Named Philharmonic Orchestra of Lower Saxony";
+        let plays: Vec<PlayHistory> = vec![PlayHistory {
+            track: Track {
+                uri: "spotify:track:long".into(),
+                name: format!("{long}, {long}"),
+                duration_ms: 200_000,
+                artists: vec![ArtistRef {
+                    name: long.into(),
+                    ..Default::default()
+                }],
+                album: Some(Album {
+                    name: long.into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            played_at: Some("2026-12-24T10:00:00Z".into()),
+            context: None,
+        }];
+        let artists = top_artists_in(&plays, None, 10);
+        let albums = top_albums_in(&plays, None, 5);
+        let tracks = top_tracks_with_counts_in(&plays, None, 20);
+        app.locale = locale("tr");
+        for width in [453.0_f32, 720.0, 930.0] {
+            let texts = painted::texts(&ctx, width, |ui| {
+                insights_row(&mut app, ui, &artists, &albums, &[1, 2, 3, 4]);
+                top_tracks_section(&mut app, ui, &tracks);
+            });
+            assert!(texts.iter().filter(|text| text.text.contains(long)).count() >= 5);
+            painted::assert_whole(&texts, &width.to_string());
+        }
+        app.backend.shutdown();
+        let _ = std::fs::remove_dir_all(root);
     }
 }

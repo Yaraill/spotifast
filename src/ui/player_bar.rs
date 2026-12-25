@@ -78,7 +78,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         .frame(Frame::new().fill(frame_fill).inner_margin(Margin::ZERO))
         .show(ui, |ui| {
             let outer = ui.max_rect();
-            let (dock, rect, radius) = dock_geometry(outer, style);
+            let (dock, rect, raw_radius) = dock_geometry(outer, style);
+            let radius = if palette.sharp && !classic {
+                raw_radius.min(f32::from(theme::SHARP_PANEL))
+            } else {
+                raw_radius
+            };
             let now = app.now_playing();
             if !classic {
                 let corner = egui::CornerRadius::same(radius.min(127.0) as u8);

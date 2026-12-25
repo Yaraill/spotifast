@@ -120,6 +120,37 @@ impl AudioTap {
         }
     }
 
+    /// Realtime-safe push for pre-volume stereo `f32` frames rendered by the
+    /// output mixer during an overlapping crossfade. Uses `try_lock` and stack
+    /// buffers so the audio callback never blocks or allocates.
+    pub fn try_push_f32(&self, interleaved: &[f32], gain: f32) {
+        if let Ok(mut samples) = self.samples.try_lock() {
+            for frame in interleaved.as_chunks::<{ NUM_CHANNELS as usize }>().0 {
+                let mono = (frame[0] + frame[1]) * 0.5 * gain;
+                if samples.len() == KEPT {
+                    samples.pop_front();
+                }
+                samples.push_back(mono);
+            }
+        }
+        #[cfg(feature = "milkdrop")]
+        for slot in [&self.shm, &self.pane_shm] {
+            if let Ok(ring) = slot.try_lock()
+                && let Some(ring) = ring.as_ref()
+            {
+                const FRAMES: usize = 256;
+                let mut stereo = [0.0f32; FRAMES * 2];
+                let (frames, _) = interleaved.as_chunks::<{ NUM_CHANNELS as usize }>();
+                for piece in frames.chunks(FRAMES) {
+                    for (out, frame) in stereo.as_chunks_mut::<2>().0.iter_mut().zip(piece) {
+                        *out = [frame[0] * gain, frame[1] * gain];
+                    }
+                    ring.push(&stereo[..piece.len() * 2]);
+                }
+            }
+        }
+    }
+
     /// `push` for a realtime thread: no allocation, and nothing it would
     /// have to wait for. A window being read costs the picture this block,
     /// which is better than the sound waiting for the picture.
@@ -226,6 +257,7 @@ impl Tapped {
         eq: crate::eq::SharedEq,
         normalisation: Arc<std::sync::atomic::AtomicU64>,
     ) -> Self {
+        control.set_tap(Arc::clone(&tap));
         Self {
             inner,
             control,
@@ -285,7 +317,13 @@ impl Sink for Tapped {
                 } else {
                     1.0
                 };
-                self.tap.push(&samples, restore);
+                self.control.set_tap_gain(restore);
+                // During crossfade tail pre-buffering and overlap, the output
+                // mixer taps the live summed post-EQ, pre-volume stream so the
+                // visualiser stays in real-time sync instead of jumping ahead.
+                if !self.control.mixer_tapping() {
+                    self.tap.push(&samples, restore);
+                }
                 let attenuation = self.volume.attenuation_factor();
                 if self.applies_volume {
                     for sample in &mut samples {

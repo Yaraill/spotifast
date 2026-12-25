@@ -594,7 +594,7 @@ pub fn menu_frame(palette: &Palette) -> egui::Frame {
     egui::Frame::new()
         .fill(palette.overlay)
         .stroke(Stroke::new(1.0, palette.outline))
-        .corner_radius(CornerRadius::same(theme::RADIUS))
+        .corner_radius(CornerRadius::same(palette.corner(theme::RADIUS)))
         .inner_margin(egui::Margin::same(6))
         .shadow(egui::epaint::Shadow {
             offset: [0, 6],
@@ -1980,19 +1980,20 @@ pub(crate) fn paint_row_fill(
     hovered: bool,
     hover: bool,
 ) {
+    let radius = CornerRadius::same(palette.corner(6));
     if picked {
         // Keep the existing translucent selection, using a neutral palette
         // color so selecting a song does not mark it as playing.
         ui.painter().rect_filled(
             rect,
-            CornerRadius::same(6),
+            radius,
             palette
                 .secondary
                 .gamma_multiply(if hovered { 0.30 } else { 0.20 }),
         );
     } else if hovered && hover {
         ui.painter()
-            .rect_filled(rect, CornerRadius::same(6), row_hover_fill(palette));
+            .rect_filled(rect, radius, row_hover_fill(palette));
     }
 }
 
@@ -3107,14 +3108,18 @@ pub fn card(
         if hovered {
             ui.painter().rect_filled(
                 rect,
-                CornerRadius::same(theme::RADIUS),
+                CornerRadius::same(palette.corner(theme::RADIUS)),
                 palette
                     .surface_hover
                     .gamma_multiply(if palette.dark { 0.8 } else { 1.0 }),
             );
         }
         let image_rect = Rect::from_min_size(rect.min + vec2(PAD, PAD), Vec2::splat(image_size));
-        let radius = if circular { image_size / 2.0 } else { 6.0 };
+        let radius = if circular {
+            image_size / 2.0
+        } else {
+            f32::from(palette.corner(6))
+        };
         paint_shadow(ui, &palette, image_rect, radius);
         paint_cover(
             ui,
@@ -3772,7 +3777,9 @@ pub fn chip_row(
             ui.horizontal(add_contents);
         });
     ui.set_style(style);
-    let rect = row.inner_rect;
+    // egui reports the inner rect at the height it was offered, which in a page
+    // is the rest of the page: the fade and the wheel belong to the row alone.
+    let rect = Rect::from_min_size(row.inner_rect.min, vec2(row.inner_rect.width(), row.content_size.y));
     let offset_x = row.state.clamped_offset().x;
     let hit_rect = rect.intersect(ui.clip_rect());
     if hit_rect.is_positive()
@@ -4092,7 +4099,7 @@ pub fn labeled_field(
             ui.add_space(6.0);
             Frame::new()
                 .fill(palette.surface)
-                .corner_radius(CornerRadius::same(8))
+                .corner_radius(CornerRadius::same(palette.corner(8)))
                 .inner_margin(Margin::symmetric(12, 10))
                 .show(ui, |ui| {
                     text_edit(
@@ -4360,6 +4367,36 @@ mod tests {
     use crate::model::{Action, Page};
     use crate::paths::AppDirs;
     use crate::settings::Settings;
+
+    /// The fade that says more chips follow covers their row, not the page
+    /// below it.
+    #[test]
+    fn the_fade_of_an_overflowing_chip_row_stays_in_the_row() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(200.0, 900.0))),
+                ..Default::default()
+            },
+            |ui| {
+                chip_row(ui, egui::Id::unique("chips"), egui::Color32::WHITE, |ui| {
+                    ui.allocate_exact_size(vec2(600.0, 30.0), Sense::hover());
+                });
+            },
+        );
+        output.textures_delta.clear();
+        let fades: Vec<f32> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Mesh(mesh) => Some(mesh.calc_bounds().height()),
+                _ => None,
+            })
+            .collect();
+        // egui paints a fade of its own over the same edge.
+        assert!(!fades.is_empty() && fades.iter().all(|height| *height == 30.0), "{fades:?}");
+    }
 
     #[test]
     fn editing_a_proxy_endpoint_clears_its_password_but_password_entry_is_preserved() {

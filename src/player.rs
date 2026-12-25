@@ -51,6 +51,7 @@ pub struct EngineConfig {
     pub normalisation: bool,
     pub autoplay: bool,
     pub gapless: bool,
+    pub crossfade_secs: u8,
     /// The saved output, an id or an older build's name (`crate::sink::Saved`).
     pub audio_device: Option<String>,
     pub initial_volume: u16,
@@ -314,6 +315,7 @@ pub enum PlayerCommand {
     VolumePreview(u16),
     Shuffle(bool),
     Repeat(RepeatMode),
+    Crossfade(u8),
     Load(LoadSpec),
     /// Take over the active Connect session, including its queue and position.
     Transfer,
@@ -501,6 +503,10 @@ impl KeptPlayer {
     /// Stops the song, when nothing is going to pick it up.
     pub fn stop(&self) {
         self.player.stop();
+    }
+
+    pub fn set_crossfade_secs(&self, secs: u8) {
+        self.audio.set_crossfade_secs(secs);
     }
 
     /// Pauses the song or plays it again, while there is no session to ask.
@@ -709,7 +715,8 @@ impl Engine {
         let normalisation_factor = Arc::new(std::sync::atomic::AtomicU64::new(1.0f64.to_bits()));
         let player_config = PlayerConfig {
             bitrate: config.bitrate(),
-            gapless: config.gapless,
+            // Overlapping crossfade keeps the sink open across tracks.
+            gapless: config.gapless || config.crossfade_secs > 0,
             normalisation: config.normalisation,
             normalisation_type: NormalisationType::Auto,
             position_update_interval: Some(Duration::from_secs(1)),
@@ -740,6 +747,7 @@ impl Engine {
             ..LocalState::default()
         }));
         let audio = AudioControl::new(config.buffer_ms);
+        audio.set_crossfade_secs(config.crossfade_secs);
         let (sink_builder, volume) = sink_builder(
             config,
             Arc::clone(&state),
@@ -1108,6 +1116,7 @@ impl Engine {
                     spirc.repeat_track(true)?;
                 }
             },
+            PlayerCommand::Crossfade(secs) => self.audio.set_crossfade_secs(secs),
             PlayerCommand::Transfer => spirc.transfer(None)?,
             PlayerCommand::Load(spec) => {
                 let playing_track = spec
@@ -2558,6 +2567,7 @@ mod tests {
             normalisation: false,
             autoplay: true,
             gapless: true,
+            crossfade_secs: 0,
             audio_device: None,
             initial_volume: 1,
             volume_dir: PathBuf::new(),
