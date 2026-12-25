@@ -419,10 +419,12 @@ struct SoloistPlayingSnapshot {
     standalone_or_list_end: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PlayStatsCacheKey {
-    date: jiff::civil::Date,
+    plays_revision: u64,
     counted_revision: u64,
+    date: jiff::civil::Date,
+    tz_offset_seconds: i32,
 }
 
 struct PlayStatsCache {
@@ -430,6 +432,29 @@ struct PlayStatsCache {
     today: (usize, u64),
     yesterday: (usize, u64),
     week: (usize, u64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ListeningStatsCacheKey {
+    plays_revision: u64,
+    counted_revision: u64,
+    period: crate::history::StatsPeriod,
+    date: jiff::civil::Date,
+    tz_offset_seconds: i32,
+}
+
+pub(crate) struct ListeningStatsSnapshot {
+    pub earliest_play_date: Option<jiff::civil::Date>,
+    pub summary: crate::history::ListeningSummary,
+    pub week_buckets: [crate::history::DayBucket; 7],
+    pub top_artists: Vec<crate::history::RankedArtist>,
+    pub top_albums: Vec<crate::history::RankedAlbum>,
+    pub top_tracks: Vec<crate::history::RankedTrack>,
+}
+
+struct ListeningStatsCache {
+    key: ListeningStatsCacheKey,
+    snapshot: std::sync::Arc<ListeningStatsSnapshot>,
 }
 
 /// Plays per song in one period, for the badges drawn on every frame.
@@ -910,6 +935,7 @@ pub struct App {
     plays_unanswered: u32,
     play_stats_cache: RefCell<Option<PlayStatsCache>>,
     period_counts_cache: RefCell<Option<PeriodCountsCache>>,
+    listening_stats_cache: RefCell<Option<ListeningStatsCache>>,
     pub stats_period: crate::history::StatsPeriod,
     pub pulse_yesterday: bool,
     /// Context and track URIs whose pending play buttons show a spinner.
@@ -1838,6 +1864,7 @@ impl App {
             plays_unanswered: 0,
             play_stats_cache: RefCell::new(None),
             period_counts_cache: RefCell::new(None),
+            listening_stats_cache: RefCell::new(None),
             stats_period: crate::history::StatsPeriod::default(),
             pulse_yesterday: false,
             pending_play_keys: Vec::new(),
@@ -7904,8 +7931,10 @@ impl App {
     /// and state of the history: song rows ask on every frame.
     fn period_play_count(&self, uri: &str, period: TopPeriod, today: jiff::civil::Date) -> usize {
         let key = PlayStatsCacheKey {
-            date: today,
+            plays_revision: self.plays.revision(),
             counted_revision: self.counted_revision,
+            date: today,
+            tz_offset_seconds: jiff::Zoned::now().offset().seconds(),
         };
         let mut cache = self.period_counts_cache.borrow_mut();
         if !cache
@@ -7939,10 +7968,16 @@ impl App {
             .unwrap_or(0)
     }
 
-    fn cached_play_stats(&self, date: jiff::civil::Date) -> ((usize, u64), (usize, u64), (usize, u64)) {
+    fn cached_play_stats_with_offset(
+        &self,
+        date: jiff::civil::Date,
+        tz_offset_seconds: i32,
+    ) -> ((usize, u64), (usize, u64), (usize, u64)) {
         let key = PlayStatsCacheKey {
-            date,
+            plays_revision: self.plays.revision(),
             counted_revision: self.counted_revision,
+            date,
+            tz_offset_seconds,
         };
         if let Some(cache) = self.play_stats_cache.borrow().as_ref()
             && cache.key == key
@@ -7962,6 +7997,66 @@ impl App {
             week,
         });
         (today, yesterday, week)
+    }
+
+    fn cached_play_stats(&self, date: jiff::civil::Date) -> ((usize, u64), (usize, u64), (usize, u64)) {
+        self.cached_play_stats_with_offset(date, jiff::Zoned::now().offset().seconds())
+    }
+
+    /// Derived Listening Stats snapshot cached by history revisions, selected period,
+    /// local calendar date, and system timezone offset.
+    pub(crate) fn listening_stats_snapshot(
+        &self,
+        period: crate::history::StatsPeriod,
+        today: jiff::civil::Date,
+        tz_offset_seconds: i32,
+    ) -> std::sync::Arc<ListeningStatsSnapshot> {
+        let key = ListeningStatsCacheKey {
+            plays_revision: self.plays.revision(),
+            counted_revision: self.counted_revision,
+            period,
+            date: today,
+            tz_offset_seconds,
+        };
+        if let Some(cache) = self.listening_stats_cache.borrow().as_ref()
+            && cache.key == key
+        {
+            return std::sync::Arc::clone(&cache.snapshot);
+        }
+        let plays = self.counted_plays();
+        let earliest_play_date = crate::history::earliest_play_date_in(plays);
+        let summary = crate::history::listening_summary_in(plays, period, today);
+        let week_buckets = crate::history::daily_breakdown_week_in(
+            plays,
+            crate::ui::stats::chart_day(period, today),
+        );
+        let (top_artists, top_albums, top_tracks) = if summary.plays == 0 {
+            (Vec::new(), Vec::new(), Vec::new())
+        } else {
+            let range = period.date_range(today);
+            (
+                crate::history::top_artists_in(plays, range, 10),
+                crate::history::top_albums_in(plays, range, 5),
+                crate::history::top_tracks_with_counts_in(
+                    plays,
+                    range,
+                    crate::ui::stats::TRACK_ROW_COUNT,
+                ),
+            )
+        };
+        let snapshot = std::sync::Arc::new(ListeningStatsSnapshot {
+            earliest_play_date,
+            summary,
+            week_buckets,
+            top_artists,
+            top_albums,
+            top_tracks,
+        });
+        *self.listening_stats_cache.borrow_mut() = Some(ListeningStatsCache {
+            key,
+            snapshot: std::sync::Arc::clone(&snapshot),
+        });
+        snapshot
     }
 
     /// Plays and total track duration listened on local `date` across Spotifast and merged history.
@@ -45509,6 +45604,392 @@ mod tests {
         assert_eq!(
             app.period_play_count(uri, TopPeriod::Yesterday, tomorrow),
             2
+        );
+        app.backend.shutdown();
+    }
+
+    fn rich_play(
+        id: &str,
+        artist: &str,
+        album: &str,
+        at: &str,
+        duration_ms: u32,
+    ) -> crate::api::models::PlayHistory {
+        crate::api::models::PlayHistory {
+            track: Track {
+                id: Some(id.into()),
+                uri: format!("spotify:track:{id}"),
+                name: format!("Track {id}"),
+                duration_ms,
+                artists: vec![crate::api::models::ArtistRef {
+                    id: Some(format!("art-{artist}")),
+                    uri: Some(format!("spotify:artist:art-{artist}")),
+                    name: artist.into(),
+                }],
+                album: Some(crate::api::models::Album {
+                    id: format!("alb-{album}"),
+                    uri: format!("spotify:album:alb-{album}"),
+                    name: album.into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            played_at: Some(at.into()),
+            context: None,
+        }
+    }
+
+    #[test]
+    fn steady_state_home_pulse_and_listening_stats_perform_zero_scans() {
+        let mut app = headless_app();
+        let today = jiff::civil::date(2026, 12, 23);
+        let tz_offset = jiff::Zoned::now().offset().seconds();
+        app.set_counted_plays(vec![
+            rich_play("t1", "Alpha", "One", "2026-12-23T12:00:00Z", 180_000),
+            rich_play("t2", "Beta", "Two", "2026-12-22T12:00:00Z", 210_000),
+            rich_play("t1", "Alpha", "One", "2026-12-21T12:00:00Z", 180_000),
+        ]);
+
+        // Warm caches once.
+        let pulse_today = app.today_play_stats(today);
+        let pulse_yesterday = app.yesterday_play_stats(today);
+        let pulse_week = app.week_play_stats(today);
+        let first_snapshot =
+            app.listening_stats_snapshot(crate::history::StatsPeriod::ThisWeek, today, tz_offset);
+
+        // Steady-state frames must perform zero timestamp-parsing scans and reuse the cached Arc.
+        crate::history::reset_play_local_datetime_calls();
+        for _ in 0..100 {
+            assert_eq!(app.today_play_stats(today), pulse_today);
+            assert_eq!(app.yesterday_play_stats(today), pulse_yesterday);
+            assert_eq!(app.week_play_stats(today), pulse_week);
+            let snapshot = app.listening_stats_snapshot(
+                crate::history::StatsPeriod::ThisWeek,
+                today,
+                tz_offset,
+            );
+            assert!(std::sync::Arc::ptr_eq(&first_snapshot, &snapshot));
+        }
+        assert_eq!(
+            crate::history::play_local_datetime_calls(),
+            0,
+            "steady-state frames must not scan play history"
+        );
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn listening_stats_and_pulse_caches_invalidate_on_mutations_period_date_and_tz() {
+        let mut app = headless_app();
+        let today = jiff::civil::date(2026, 12, 23);
+        let tomorrow = jiff::civil::date(2026, 12, 24);
+        let tz_offset = jiff::Zoned::now().offset().seconds();
+
+        let p1 = rich_play("t1", "Alpha", "One", "2026-12-23T12:00:00Z", 180_000);
+        app.plays
+            .record(p1.track.clone(), p1.played_at.unwrap().parse().unwrap());
+        app.rebuild_recents();
+
+        let snap0 =
+            app.listening_stats_snapshot(crate::history::StatsPeriod::ThisWeek, today, tz_offset);
+        assert_eq!(snap0.summary.plays, 1);
+        assert_eq!(
+            app.cached_play_stats_with_offset(today, tz_offset).0,
+            (1, 180_000)
+        );
+
+        // 1. Recording a new local play + rebuild_recents invalidates both caches.
+        let p2 = rich_play("t2", "Beta", "Two", "2026-12-23T13:00:00Z", 200_000);
+        app.plays
+            .record(p2.track.clone(), p2.played_at.unwrap().parse().unwrap());
+        app.rebuild_recents();
+        crate::history::reset_play_local_datetime_calls();
+        let snap1 =
+            app.listening_stats_snapshot(crate::history::StatsPeriod::ThisWeek, today, tz_offset);
+        assert!(!std::sync::Arc::ptr_eq(&snap0, &snap1));
+        assert_eq!(snap1.summary.plays, 2);
+        assert!(crate::history::play_local_datetime_calls() > 0);
+
+        crate::history::reset_play_local_datetime_calls();
+        assert_eq!(
+            app.cached_play_stats_with_offset(today, tz_offset).0,
+            (2, 380_000)
+        );
+        assert!(crate::history::play_local_datetime_calls() > 0);
+
+        // 2. Changing StatsPeriod invalidates listening_stats_cache.
+        crate::history::reset_play_local_datetime_calls();
+        let snap_all =
+            app.listening_stats_snapshot(crate::history::StatsPeriod::AllTime, today, tz_offset);
+        assert!(!std::sync::Arc::ptr_eq(&snap1, &snap_all));
+        assert!(crate::history::play_local_datetime_calls() > 0);
+
+        // 3. Advancing local date (midnight rollover) invalidates both caches.
+        crate::history::reset_play_local_datetime_calls();
+        let snap_tomorrow =
+            app.listening_stats_snapshot(crate::history::StatsPeriod::AllTime, tomorrow, tz_offset);
+        assert!(!std::sync::Arc::ptr_eq(&snap_all, &snap_tomorrow));
+        assert!(crate::history::play_local_datetime_calls() > 0);
+
+        crate::history::reset_play_local_datetime_calls();
+        let tomorrow_pulse = app.cached_play_stats_with_offset(tomorrow, tz_offset);
+        assert_eq!(tomorrow_pulse.0, (0, 0));
+        assert_eq!(tomorrow_pulse.1, (2, 380_000));
+        assert!(crate::history::play_local_datetime_calls() > 0);
+
+        // 4. Changing timezone offset invalidates both caches.
+        let shifted_offset = tz_offset + 3600;
+        crate::history::reset_play_local_datetime_calls();
+        let snap_tz = app.listening_stats_snapshot(
+            crate::history::StatsPeriod::AllTime,
+            tomorrow,
+            shifted_offset,
+        );
+        assert!(!std::sync::Arc::ptr_eq(&snap_tomorrow, &snap_tz));
+        assert!(crate::history::play_local_datetime_calls() > 0);
+
+        crate::history::reset_play_local_datetime_calls();
+        let _ = app.cached_play_stats_with_offset(tomorrow, shifted_offset);
+        assert!(crate::history::play_local_datetime_calls() > 0);
+
+        // 5. Clearing history invalidates both caches.
+        app.plays.clear();
+        app.rebuild_recents();
+        let snap_cleared = app.listening_stats_snapshot(
+            crate::history::StatsPeriod::AllTime,
+            tomorrow,
+            shifted_offset,
+        );
+        assert!(!std::sync::Arc::ptr_eq(&snap_tz, &snap_cleared));
+        assert_eq!(snap_cleared.summary.plays, 0);
+        assert_eq!(
+            app.cached_play_stats_with_offset(tomorrow, shifted_offset)
+                .1,
+            (0, 0)
+        );
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn cached_stats_match_direct_history_functions_across_all_periods_and_pulse_modes() {
+        let mut app = headless_app();
+        let today = jiff::civil::date(2026, 12, 23);
+        let tz_offset = jiff::Zoned::now().offset().seconds();
+        let plays = vec![
+            rich_play("t1", "Alpha", "One", "2026-12-23T12:00:00Z", 180_000),
+            rich_play("t1", "Alpha", "One", "2026-12-23T14:00:00Z", 180_000),
+            rich_play("t2", "Beta", "Two", "2026-12-22T12:00:00Z", 210_000),
+            rich_play("t3", "Alpha", "One", "2026-12-21T16:00:00Z", 240_000),
+            rich_play("t4", "Gamma", "Three", "2026-12-16T18:00:00Z", 300_000),
+            rich_play("t5", "Delta", "Four", "2026-11-30T11:00:00Z", 195_000),
+            rich_play("t6", "Epsilon", "Five", "2026-09-01T15:00:00Z", 220_000),
+        ];
+        app.set_counted_plays(plays);
+        let counted = app.counted_plays().to_vec();
+
+        for period in crate::history::StatsPeriod::ALL {
+            let cached = app.listening_stats_snapshot(period, today, tz_offset);
+            let range = period.date_range(today);
+            assert_eq!(
+                cached.earliest_play_date,
+                crate::history::earliest_play_date_in(&counted),
+                "{period:?}"
+            );
+            assert_eq!(
+                cached.summary,
+                crate::history::listening_summary_in(&counted, period, today),
+                "{period:?}"
+            );
+            assert_eq!(
+                cached.week_buckets,
+                crate::history::daily_breakdown_week_in(
+                    &counted,
+                    crate::ui::stats::chart_day(period, today),
+                ),
+                "{period:?}"
+            );
+
+            let expected_artists = crate::history::top_artists_in(&counted, range, 10);
+            assert_eq!(
+                cached.top_artists.len(),
+                expected_artists.len(),
+                "{period:?}"
+            );
+            for (got, want) in cached.top_artists.iter().zip(&expected_artists) {
+                assert_eq!(got.name, want.name, "{period:?}");
+                assert_eq!(got.id, want.id, "{period:?}");
+                assert_eq!(got.uri, want.uri, "{period:?}");
+                assert_eq!(got.count, want.count, "{period:?}");
+                assert_eq!(got.duration_ms, want.duration_ms, "{period:?}");
+            }
+
+            let expected_albums = crate::history::top_albums_in(&counted, range, 5);
+            assert_eq!(cached.top_albums.len(), expected_albums.len(), "{period:?}");
+            for (got, want) in cached.top_albums.iter().zip(&expected_albums) {
+                assert_eq!(got.album.id, want.album.id, "{period:?}");
+                assert_eq!(got.album.name, want.album.name, "{period:?}");
+                assert_eq!(got.artist_name, want.artist_name, "{period:?}");
+                assert_eq!(got.count, want.count, "{period:?}");
+                assert_eq!(got.duration_ms, want.duration_ms, "{period:?}");
+            }
+
+            let expected_tracks = crate::history::top_tracks_with_counts_in(
+                &counted,
+                range,
+                crate::ui::stats::TRACK_ROW_COUNT,
+            );
+            assert_eq!(cached.top_tracks.len(), expected_tracks.len(), "{period:?}");
+            for (got, want) in cached.top_tracks.iter().zip(&expected_tracks) {
+                assert_eq!(got.track.uri, want.track.uri, "{period:?}");
+                assert_eq!(got.track.name, want.track.name, "{period:?}");
+                assert_eq!(got.count, want.count, "{period:?}");
+            }
+        }
+
+        // Verify Home Pulse stats across Today, Yesterday, ThisWeek, and AllTime.
+        let yesterday = today.yesterday().unwrap();
+        let week_start = crate::history::week_start_monday(today);
+        assert_eq!(
+            app.today_play_stats(today),
+            crate::history::stats_for_date_in(&counted, today)
+        );
+        assert_eq!(
+            app.yesterday_play_stats(today),
+            crate::history::stats_for_date_in(&counted, yesterday)
+        );
+        assert_eq!(
+            app.week_play_stats(today),
+            crate::history::stats_for_range_in(&counted, week_start, today)
+        );
+        assert_eq!(app.counted_plays().len(), counted.len());
+        app.backend.shutdown();
+    }
+
+    /// Before-and-after benchmark on a 10,000-play history fixture over 1,000 steady-state frames.
+    /// Run in release mode with:
+    /// `cargo test --release --locked --lib bench_cached_history_stats_10k -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_cached_history_stats_10k() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let mut app = headless_app();
+        let today = jiff::civil::date(2026, 12, 23);
+        let tz_offset = jiff::Zoned::now().offset().seconds();
+        let base_ts: jiff::Timestamp = "2026-12-23T22:00:00Z".parse().unwrap();
+
+        let plays: Vec<crate::api::models::PlayHistory> = (0..10_000usize)
+            .map(|i| {
+                let ts = base_ts
+                    .checked_sub(jiff::Span::new().seconds((i as i64) * 300))
+                    .unwrap();
+                let track_idx = i % 50;
+                let artist_idx = i % 15;
+                let album_idx = i % 20;
+                rich_play(
+                    &format!("t{track_idx}"),
+                    &format!("Artist {artist_idx}"),
+                    &format!("Album {album_idx}"),
+                    &ts.to_string(),
+                    180_000 + ((i % 90) as u32) * 1_000,
+                )
+            })
+            .collect();
+        app.set_counted_plays(plays);
+        let period = crate::history::StatsPeriod::ThisWeek;
+        let frames = 1_000usize;
+
+        let median_ns = |mut samples: Vec<u128>| -> u128 {
+            samples.sort_unstable();
+            samples[samples.len() / 2]
+        };
+
+        // --- Listening Stats: BEFORE (uncached, including 10k clone as before) ---
+        let mut stats_before = Vec::with_capacity(frames);
+        for _ in 0..frames {
+            let start = Instant::now();
+            let cloned = app.counted_plays().to_vec();
+            let earliest = crate::history::earliest_play_date_in(&cloned);
+            let summary = crate::history::listening_summary_in(&cloned, period, today);
+            let week = crate::history::daily_breakdown_week_in(
+                &cloned,
+                crate::ui::stats::chart_day(period, today),
+            );
+            let range = period.date_range(today);
+            let artists = crate::history::top_artists_in(&cloned, range, 10);
+            let albums = crate::history::top_albums_in(&cloned, range, 5);
+            let tracks = crate::history::top_tracks_with_counts_in(
+                &cloned,
+                range,
+                crate::ui::stats::TRACK_ROW_COUNT,
+            );
+            black_box((earliest, summary, week, artists, albums, tracks));
+            stats_before.push(start.elapsed().as_nanos());
+        }
+
+        // --- Listening Stats: AFTER (cached) ---
+        let _ = app.listening_stats_snapshot(period, today, tz_offset);
+        let mut stats_after = Vec::with_capacity(frames);
+        for _ in 0..frames {
+            let start = Instant::now();
+            let snap = app.listening_stats_snapshot(period, today, tz_offset);
+            black_box(snap);
+            stats_after.push(start.elapsed().as_nanos());
+        }
+
+        // --- Home Pulse: BEFORE (uncached today + week scans) ---
+        let week_start = crate::history::week_start_monday(today);
+        let mut pulse_before = Vec::with_capacity(frames);
+        for _ in 0..frames {
+            let start = Instant::now();
+            let plays = app.counted_plays();
+            let d = crate::history::stats_for_date_in(plays, today);
+            let w = crate::history::stats_for_range_in(plays, week_start, today);
+            black_box((d, w));
+            pulse_before.push(start.elapsed().as_nanos());
+        }
+
+        // --- Home Pulse: AFTER (cached) ---
+        let _ = app.today_play_stats(today);
+        let _ = app.week_play_stats(today);
+        let mut pulse_after = Vec::with_capacity(frames);
+        for _ in 0..frames {
+            let start = Instant::now();
+            let d = app.today_play_stats(today);
+            let w = app.week_play_stats(today);
+            black_box((d, w));
+            pulse_after.push(start.elapsed().as_nanos());
+        }
+
+        let stats_before_med = median_ns(stats_before);
+        let stats_after_med = median_ns(stats_after);
+        let pulse_before_med = median_ns(pulse_before);
+        let pulse_after_med = median_ns(pulse_after);
+
+        let stats_reduction = (1.0 - (stats_after_med as f64 / stats_before_med as f64)) * 100.0;
+        let pulse_reduction = (1.0 - (pulse_after_med as f64 / pulse_before_med as f64)) * 100.0;
+
+        eprintln!(
+            "Listening Stats (10k plays, 1000 frames): before median = {:.2} us, after median = {:.3} us ({:.2}% reduction)",
+            stats_before_med as f64 / 1_000.0,
+            stats_after_med as f64 / 1_000.0,
+            stats_reduction
+        );
+        eprintln!(
+            "Home Pulse      (10k plays, 1000 frames): before median = {:.2} us, after median = {:.3} us ({:.2}% reduction)",
+            pulse_before_med as f64 / 1_000.0,
+            pulse_after_med as f64 / 1_000.0,
+            pulse_reduction
+        );
+
+        assert!(
+            stats_reduction >= 95.0,
+            "expected >= 95% reduction for Listening Stats, got {stats_reduction:.2}%"
+        );
+        assert!(
+            pulse_reduction >= 95.0,
+            "expected >= 95% reduction for Home Pulse, got {pulse_reduction:.2}%"
         );
         app.backend.shutdown();
     }

@@ -7,8 +7,7 @@ use egui::{CornerRadius, Rect, Sense, Vec2, pos2, vec2};
 use crate::app::App;
 use crate::history::{
     DayBucket, ListeningSummary, RankedAlbum, RankedArtist, RankedTrack, StatsPeriod,
-    daily_breakdown_week_in, listening_summary_in, top_albums_in, top_artists_in,
-    top_tracks_with_counts_in, week_bounds_monday,
+    week_bounds_monday,
 };
 use crate::i18n::{gettext, pgettext};
 use crate::model::{Action, Page, RowContext};
@@ -16,12 +15,15 @@ use crate::theme::{self, Icon};
 
 use super::widgets;
 
-const TRACK_ROW_COUNT: usize = 20;
+pub(crate) const TRACK_ROW_COUNT: usize = 20;
 
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     let locale = app.locale;
-    let today = jiff::Zoned::now().date();
+    let now = jiff::Zoned::now();
+    let today = now.date();
+    let tz_offset_seconds = now.offset().seconds();
+    let snapshot = app.listening_stats_snapshot(app.stats_period, today, tz_offset_seconds);
 
     ui.add_space(12.0);
     ui.horizontal(|ui| {
@@ -55,7 +57,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             theme::regular(13.5),
             palette.secondary,
         );
-        if let Some(date) = crate::history::earliest_play_date_in(app.counted_plays()) {
+        if let Some(date) = snapshot.earliest_play_date {
             let date_text = format_history_since_date(locale, date);
             let badge =
                 gettext(locale, "Spotifast history since {date}").replace("{date}", &date_text);
@@ -102,11 +104,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
     ui.add_space(14.0);
 
-    let plays = app.counted_plays();
-    let summary = listening_summary_in(plays, app.stats_period, today);
-    let range = app.stats_period.date_range(today);
-
-    if summary.plays == 0 && plays.is_empty() {
+    if snapshot.summary.plays == 0 && app.counted_plays().is_empty() {
         widgets::empty_state(
             ui,
             &palette,
@@ -117,14 +115,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         return;
     }
 
-    kpi_grid(ui, &palette, locale, &summary);
+    kpi_grid(ui, &palette, locale, &snapshot.summary);
     ui.add_space(14.0);
 
-    let week_buckets = daily_breakdown_week_in(plays, chart_day(app.stats_period, today));
-    weekly_chart_card(ui, &palette, locale, &week_buckets, today);
+    weekly_chart_card(ui, &palette, locale, &snapshot.week_buckets, today);
     ui.add_space(14.0);
 
-    if summary.plays == 0 {
+    if snapshot.summary.plays == 0 {
         widgets::empty_state(
             ui,
             &palette,
@@ -135,18 +132,20 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         return;
     }
 
-    let artists = top_artists_in(plays, range, 10);
-    let albums = top_albums_in(plays, range, 5);
-    let tracks = top_tracks_with_counts_in(plays, range, TRACK_ROW_COUNT);
-
-    insights_row(app, ui, &artists, &albums, &summary.time_of_day_plays);
+    insights_row(
+        app,
+        ui,
+        &snapshot.top_artists,
+        &snapshot.top_albums,
+        &snapshot.summary.time_of_day_plays,
+    );
     ui.add_space(16.0);
 
-    top_tracks_section(app, ui, &tracks);
+    top_tracks_section(app, ui, &snapshot.top_tracks);
 }
 
 /// A day of the week the weekly chart shows: the one the period ends in.
-fn chart_day(period: StatsPeriod, today: jiff::civil::Date) -> jiff::civil::Date {
+pub(crate) fn chart_day(period: StatsPeriod, today: jiff::civil::Date) -> jiff::civil::Date {
     period.date_range(today).map_or(today, |(_, end)| end)
 }
 
@@ -1070,6 +1069,7 @@ mod tests {
     #[test]
     fn the_rankings_cut_no_text_short() {
         use crate::api::models::{Album, ArtistRef, PlayHistory, Track};
+        use crate::history::{top_albums_in, top_artists_in, top_tracks_with_counts_in};
         use crate::ui::home::painted;
         let (mut app, root) = painted::demo_app("stats-text");
         let ctx = egui::Context::default();

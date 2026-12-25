@@ -329,10 +329,28 @@ pub struct RankedAlbum {
     pub duration_ms: u64,
 }
 
+#[cfg(test)]
+thread_local! {
+    static PLAY_LOCAL_DATETIME_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_play_local_datetime_calls() {
+    PLAY_LOCAL_DATETIME_CALLS.with(|calls| calls.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn play_local_datetime_calls() -> usize {
+    PLAY_LOCAL_DATETIME_CALLS.with(std::cell::Cell::get)
+}
+
 fn play_local_datetime(
     play: &PlayHistory,
     tz: &jiff::tz::TimeZone,
 ) -> Option<(jiff::civil::Date, Option<u8>)> {
+    #[cfg(test)]
+    PLAY_LOCAL_DATETIME_CALLS.with(|calls| calls.set(calls.get() + 1));
+
     let at = play.played_at.as_deref()?;
     if let Ok(ts) = at.parse::<jiff::Timestamp>() {
         let zoned = ts.to_zoned(tz.clone());
@@ -1575,5 +1593,39 @@ mod tests {
         let ranked = top_tracks_with_counts_with_tz(&plays, range, 5, &tz);
         assert_eq!(ranked[0].track.uri, "spotify:track:t1");
         assert_eq!(ranked[0].count, 2);
+    }
+
+    #[test]
+    fn history_revision_increments_on_load_record_and_clear() {
+        let default_history = History::default();
+        assert_eq!(default_history.revision(), 0);
+
+        let dir =
+            std::env::temp_dir().join(format!("spotifast-history-rev-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("history.json");
+        let _ = std::fs::remove_file(&path);
+
+        let mut history = History::load(&path);
+        assert_eq!(history.revision(), 1);
+
+        let ts: jiff::Timestamp = "2026-12-23T10:00:00Z".parse().unwrap();
+        let track = Track {
+            uri: "spotify:track:rev1".into(),
+            name: "Rev 1".into(),
+            duration_ms: 180_000,
+            ..Default::default()
+        };
+        history.record(track, ts);
+        assert_eq!(history.revision(), 2);
+
+        history.clear();
+        assert_eq!(history.revision(), 3);
+
+        // Clearing an already-empty history is a no-op and does not bump revision.
+        history.clear();
+        assert_eq!(history.revision(), 3);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
