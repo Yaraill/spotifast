@@ -1573,6 +1573,9 @@ pub enum Action {
     TogglePrivateSession,
     SetPrivateSession(bool),
     SetLyricsFullscreen(bool),
+    /// Show or leave the full screen player: the cover, the song and its
+    /// controls over moving light.
+    SetPlayerFullscreen(bool),
     LyricsLineShown(Option<usize>),
     FollowLyrics,
     PauseLyricsFollow,

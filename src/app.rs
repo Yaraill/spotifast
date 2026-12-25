@@ -861,7 +861,12 @@ pub struct App {
     /// Bumped when the account changes, so an answer for the last one is
     /// dropped.
     friends_generation: u64,
+    /// Full screen lyrics or the full screen player is open, and whether the
+    /// window was full screen already before it.
     pub lyrics_fullscreen: Option<bool>,
+    /// What full screen shows is the player rather than the lyrics. Only
+    /// while `lyrics_fullscreen` is set, which owns the window's mode.
+    pub player_fullscreen: bool,
     pub lyrics_fullscreen_seen: bool,
     lyrics_fullscreen_restoring: Option<bool>,
     lyrics_restore_maximized: bool,
@@ -1810,6 +1815,7 @@ impl App {
             friends_fetched_at: None,
             friends_generation: 0,
             lyrics_fullscreen: None,
+            player_fullscreen: false,
             lyrics_fullscreen_seen: false,
             lyrics_fullscreen_restoring: None,
             lyrics_restore_maximized: false,
@@ -4429,7 +4435,7 @@ impl App {
                         }
                         if matches!(self.lyrics, Loadable::Loaded(None) | Loadable::Failed(_)) {
                             self.lyrics = Loadable::NotLoaded;
-                            if self.show_lyrics_panel || self.lyrics_fullscreen.is_some() {
+                            if self.lyrics_shown() {
                                 self.request_lyrics();
                             }
                         }
@@ -5407,7 +5413,7 @@ impl App {
         {
             self.refresh_queue(true);
         }
-        if self.show_lyrics_panel || self.lyrics_fullscreen.is_some() {
+        if self.lyrics_shown() {
             // Fullscreen shows lyrics without the panel flag when the
             // queue column is open; a track change must refresh them.
             self.request_lyrics();
@@ -6030,7 +6036,13 @@ impl App {
 
     /// Whether full screen lyrics want MilkDrop behind them.
     pub fn milkdrop_behind_lyrics(&self) -> bool {
-        self.milkdrop_backdrop && self.lyrics_fullscreen.is_some()
+        self.milkdrop_backdrop && self.lyrics_fullscreen.is_some() && !self.player_fullscreen
+    }
+
+    /// Whether lyrics are on screen, in their panel or full screen. The full
+    /// screen player shows none, so it has none fetched.
+    fn lyrics_shown(&self) -> bool {
+        self.show_lyrics_panel || (self.lyrics_fullscreen.is_some() && !self.player_fullscreen)
     }
 
     /// MilkDrop's picture for a pane this many physical pixels big. Called
@@ -16062,8 +16074,32 @@ impl App {
         }
     }
 
+    /// Makes the window full screen for the lyrics or the player, keeping
+    /// the mode it goes back to.
+    fn enter_fullscreen(&mut self, ctx: &egui::Context) {
+        self.lyrics_fullscreen =
+            Some(self.lyrics_fullscreen_restoring.take().unwrap_or_else(|| {
+                ctx.input(|input| input.viewport().fullscreen.unwrap_or(false))
+            }));
+        #[cfg(windows)]
+        {
+            // Winit's undecorated maximized Windows client area is
+            // constrained to the work area, even in fullscreen.
+            // Clear maximization before entering, then restore it
+            // together with the original window mode on exit.
+            self.lyrics_restore_maximized |= self.lyrics_fullscreen == Some(false)
+                && ctx.input(|input| input.viewport().maximized.unwrap_or(false));
+            if self.lyrics_restore_maximized {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+            }
+        }
+        self.lyrics_fullscreen_seen = false;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+    }
+
     fn leave_lyrics_fullscreen(&mut self, ctx: &egui::Context) {
         self.end_immersive();
+        self.player_fullscreen = false;
         if let Some(was_fullscreen) = self.lyrics_fullscreen.take() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(was_fullscreen));
             if self.lyrics_restore_maximized {
@@ -17180,7 +17216,13 @@ impl App {
                 self.mark_settings_dirty();
             }
             Action::ToggleQueuePanel => {
-                self.show_queue_panel = !self.show_queue_panel;
+                // The full screen player has no queue column: asking for the
+                // queue there leaves for the panel, open already or not.
+                let from_player = self.player_fullscreen;
+                if from_player {
+                    self.leave_lyrics_fullscreen(ctx);
+                }
+                self.show_queue_panel = from_player || !self.show_queue_panel;
                 if self.show_queue_panel {
                     self.show_lyrics_panel = false;
                     self.show_friends_panel = false;
@@ -17213,24 +17255,12 @@ impl App {
                 self.set_private_session(active);
             }
             Action::SetLyricsFullscreen(fullscreen) => {
-                if fullscreen && self.lyrics_fullscreen.is_none() {
-                    self.lyrics_fullscreen =
-                        Some(self.lyrics_fullscreen_restoring.take().unwrap_or_else(|| {
-                            ctx.input(|input| input.viewport().fullscreen.unwrap_or(false))
-                        }));
-                    #[cfg(windows)]
-                    {
-                        // Winit's undecorated maximized Windows client area is
-                        // constrained to the work area, even in fullscreen.
-                        // Clear maximization before entering, then restore it
-                        // together with the original window mode on exit.
-                        self.lyrics_restore_maximized |= self.lyrics_fullscreen == Some(false)
-                            && ctx.input(|input| input.viewport().maximized.unwrap_or(false));
-                        if self.lyrics_restore_maximized {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
-                        }
+                if fullscreen && (self.lyrics_fullscreen.is_none() || self.player_fullscreen) {
+                    self.player_fullscreen = false;
+                    // From the full screen player the window already is.
+                    if self.lyrics_fullscreen.is_none() {
+                        self.enter_fullscreen(ctx);
                     }
-                    self.lyrics_fullscreen_seen = false;
                     // The queue flag is preserved: an open side panel becomes
                     // the fullscreen queue column instead of vanishing. The
                     // lyrics panel yields, so normal mode never shows both.
@@ -17241,8 +17271,18 @@ impl App {
                     self.lyrics_following = true;
                     self.lyrics_line_shown = None;
                     self.request_lyrics();
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
                 } else if !fullscreen {
+                    self.leave_lyrics_fullscreen(ctx);
+                }
+            }
+            Action::SetPlayerFullscreen(fullscreen) => {
+                if fullscreen {
+                    self.end_immersive();
+                    if self.lyrics_fullscreen.is_none() {
+                        self.enter_fullscreen(ctx);
+                    }
+                    self.player_fullscreen = true;
+                } else {
                     self.leave_lyrics_fullscreen(ctx);
                 }
             }
@@ -17908,7 +17948,10 @@ impl App {
                 }
             }
             Action::EnterImmersive => {
-                if self.lyrics_fullscreen.is_some() && self.immersive.is_none() {
+                if self.lyrics_fullscreen.is_some()
+                    && !self.player_fullscreen
+                    && self.immersive.is_none()
+                {
                     self.immersive = Some(Immersive {
                         backdrop_was: self.milkdrop_backdrop,
                         showing: false,
@@ -21561,6 +21604,77 @@ mod tests {
             app.show_queue_panel,
             "entering fullscreen keeps the open queue as its column"
         );
+    }
+
+    /// The full screen player and the lyrics take turns in one full screen,
+    /// and leaving either gives back the window's own mode.
+    #[test]
+    fn the_full_screen_player_and_lyrics_share_one_full_screen() {
+        for was_fullscreen in [false, true] {
+            let mut app = headless_app();
+            let ctx = egui::Context::default();
+            let mut input = egui::RawInput::default();
+            input
+                .viewports
+                .get_mut(&input.viewport_id)
+                .unwrap()
+                .fullscreen = Some(was_fullscreen);
+            let mut output = ctx.run_ui(input, |_| {});
+            output.textures_delta.clear();
+
+            app.apply(Action::SetPlayerFullscreen(true), &ctx);
+            assert!(app.player_fullscreen);
+            assert_eq!(app.lyrics_fullscreen, Some(was_fullscreen));
+            assert!(!app.show_lyrics_panel, "no panel waits behind the player");
+            assert!(!app.lyrics_shown(), "so no lyrics are fetched for it");
+
+            app.apply(Action::SetLyricsFullscreen(true), &ctx);
+            assert!(!app.player_fullscreen, "the lyrics take over");
+            assert!(app.lyrics_shown());
+            assert_eq!(app.lyrics_fullscreen, Some(was_fullscreen));
+
+            app.apply(Action::SetPlayerFullscreen(true), &ctx);
+            assert!(app.player_fullscreen, "and back");
+            assert_eq!(app.lyrics_fullscreen, Some(was_fullscreen));
+
+            app.apply(Action::SetPlayerFullscreen(false), &ctx);
+            assert!(!app.player_fullscreen);
+            assert_eq!(app.lyrics_fullscreen, None);
+            assert_eq!(app.lyrics_fullscreen_restoring, Some(was_fullscreen));
+        }
+    }
+
+    /// The player has no queue column, so Q there goes to the panel, and a
+    /// page opened from elsewhere leaves it too.
+    #[test]
+    fn the_queue_and_pages_leave_the_full_screen_player() {
+        let ctx = egui::Context::default();
+        for open_before in [false, true] {
+            let mut app = headless_app();
+            app.show_queue_panel = open_before;
+            app.apply(Action::SetPlayerFullscreen(true), &ctx);
+            app.apply(Action::ToggleQueuePanel, &ctx);
+            assert!(!app.player_fullscreen && app.lyrics_fullscreen.is_none());
+            assert!(app.show_queue_panel, "the queue asked for is shown");
+        }
+        let mut app = headless_app();
+        app.apply(Action::SetPlayerFullscreen(true), &ctx);
+        app.apply(Action::Open(Page::LikedSongs), &ctx);
+        assert!(!app.player_fullscreen && app.lyrics_fullscreen.is_none());
+    }
+
+    /// MilkDrop belongs to the lyrics: the player neither draws nor opens it.
+    #[test]
+    fn the_full_screen_player_keeps_milkdrop_out() {
+        let ctx = egui::Context::default();
+        let mut app = headless_app();
+        app.milkdrop_backdrop = true;
+        app.apply(Action::SetLyricsFullscreen(true), &ctx);
+        assert!(app.milkdrop_behind_lyrics());
+        app.apply(Action::SetPlayerFullscreen(true), &ctx);
+        assert!(!app.milkdrop_behind_lyrics());
+        app.apply(Action::EnterImmersive, &ctx);
+        assert!(app.immersive.is_none());
     }
 
     /// Entering fullscreen never leaves both side panels open: the

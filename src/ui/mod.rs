@@ -25,6 +25,7 @@ pub mod show;
 pub mod sidebar;
 pub mod skin_cards;
 mod soloist;
+mod stage;
 pub mod stats;
 pub mod topbar;
 mod update;
@@ -84,6 +85,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         toasts(app, ctx, theme::PLAYER_BAR_HEIGHT + 16.0);
         keys::handle_touchpad(app, ctx);
         app.end_effective_palette(saved_palette);
+        return;
+    }
+    if app.player_fullscreen && app.lyrics_fullscreen.is_some() {
+        stage::show(app, ui);
+        devices::popup(app, ctx);
+        dialogs::show(app, ctx);
+        toasts(app, ctx, 24.0);
+        keys::handle_touchpad(app, ctx);
         return;
     }
     let saved_palette = app.begin_effective_palette(ui);

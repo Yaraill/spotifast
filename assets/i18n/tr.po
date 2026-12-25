@@ -294,6 +294,10 @@ msgstr "Tam ekrandan çık (Esc)"
 msgid "Full screen lyrics"
 msgstr "Tam ekran şarkı sözleri"
 
+#: src/ui/player_bar.rs src/ui/keys.rs
+msgid "Full screen player"
+msgstr "Tam ekran oynatıcı"
+
 #: src/ui/player_bar.rs:1008
 msgid "Volume (%)"
 msgstr "Ses düzeyi (%)"

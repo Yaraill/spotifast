@@ -223,6 +223,22 @@ Click the cover at the top of a playlist, album, artist, or podcast page to
 see it enlarged, at the largest size Spotify has. Click anywhere or press
 `Esc` to return to the page.
 
+## Full screen player
+
+Press **Shift+F**, or the disc button in the player bar, to fill the screen
+with the playing song: its cover large in the middle, its name and progress
+beneath, and soft lights behind that drift slowly in the cover's colours.
+
+The buttons and the pointer disappear after three seconds without the mouse
+moving, and come back when it moves. They stay while the song is paused. The
+microphone button, or **F**, shows the full screen lyrics instead, and **Q**
+goes back to the window with the queue open. **Esc** leaves.
+
+The lights move only while music plays, and hold still when your desktop asks
+for less motion. With **Colour from album art** off they take the theme's
+accent colour. In a narrow window the disc button hides; the shortcut still
+works.
+
 ## Links in playlist descriptions
 
 Links in a playlist's description stand out from the rest of it and can be
@@ -357,6 +373,7 @@ Winamp skins do not yet have equivalent accessibility coverage.
 | `S` / `R` | Shuffle / cycle repeat |
 | `Q` | Queue panel, or the queue column in full screen |
 | `F` | Enter or leave full screen lyrics |
+| `Shift+F` | Enter or leave the full screen player |
 | `V` | Full screen lyrics: MilkDrop or the cover's art behind the words |
 | `N` / `P` | Full screen lyrics: next or previous MilkDrop preset |
 | `Ctrl+F` or `/` | Search |

@@ -271,7 +271,7 @@ fn visualizer(app: &mut App, ui: &egui::Ui, rect: Rect, now: Option<&NowPlaying>
 /// brightness, so the words the bars pass behind always stand out: no lighter
 /// than [`DARK_CEILING`] under the dark theme's white text, no darker than
 /// [`LIGHT_FLOOR`] under the light theme's dark text.
-fn vis_colours(art: Option<&[[u8; 3]]>, accent: Color32, dark: bool) -> Vec<Color32> {
+pub(super) fn vis_colours(art: Option<&[[u8; 3]]>, accent: Color32, dark: bool) -> Vec<Color32> {
     use crate::images::has_hue;
     use egui::ecolor::Hsva;
     let keep = |mut colour: Hsva, vivid: bool| {
@@ -792,7 +792,7 @@ fn now_playing_block(app: &mut App, ui: &mut egui::Ui, region: Rect, now: Option
 const TRANSPORT_WIDTHS: [f32; 5] = [29.0, 30.0, 36.0, 30.0, 29.0];
 const TRANSPORT_GAP: f32 = 10.0;
 
-/// The transport's buttons from Shuffle to Repeat, centred in the bar.
+/// The width of the transport's buttons from Shuffle to Repeat.
 fn transport_width() -> f32 {
     TRANSPORT_WIDTHS.iter().sum::<f32>() + TRANSPORT_GAP * 4.0
 }
@@ -806,7 +806,6 @@ fn transport_id(ui: &mut egui::Ui, name: &'static str) -> egui::Id {
 }
 
 fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region: Rect) {
-    let palette = app.palette;
     // Everything here is placed with explicit rects: egui's implicit rows
     // centre each widget in the row height known when it is added, which
     // left earlier icons riding high next to the play disc.
@@ -817,6 +816,30 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
     // on screen this puts equal breathing room above and beneath the
     // cluster.
     let cy = region.center().y - 8.0;
+    transport_buttons(app, ui, now, pos2(region.center().x, cy), 1.0);
+    // Progress row, just below the buttons (disc bottom + 6px gap + half of
+    // the time text's line height).
+    let slider_width = (region.width() - 120.0).clamp(120.0, 620.0);
+    progress_row(
+        app,
+        ui,
+        now,
+        pos2(region.center().x, cy + 31.0),
+        slider_width,
+    );
+}
+
+/// Shuffle, Previous, Play, Next and Repeat, centred on `center` and drawn
+/// at `scale` times their size in the bar.
+pub(super) fn transport_buttons(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    now: Option<&NowPlaying>,
+    center: egui::Pos2,
+    scale: f32,
+) {
+    let palette = app.palette;
+    let cy = center.y;
     let enabled = now.is_some_and(|now| now.can_control) || app.is_connected();
     let playing = now.is_some_and(|now| now.playing);
     let loading = now.is_some_and(|now| now.loading);
@@ -829,11 +852,12 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
         palette.dim
     };
 
-    let widths = TRANSPORT_WIDTHS;
-    let mut x = region.center().x - transport_width() / 2.0;
+    let widths = TRANSPORT_WIDTHS.map(|width| width * scale);
+    let disc_size = 36.0 * scale;
+    let mut x = center.x - transport_width() * scale / 2.0;
     let mut slot = |width: f32| {
-        let rect = Rect::from_center_size(pos2(x + width / 2.0, cy), vec2(width, 36.0));
-        x += width + TRANSPORT_GAP;
+        let rect = Rect::from_center_size(pos2(x + width / 2.0, cy), vec2(width, disc_size));
+        x += width + TRANSPORT_GAP * scale;
         rect
     };
     let centered = |ui: &mut egui::Ui, rect: Rect| {
@@ -861,7 +885,7 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
         } else {
             Icon::Shuffle
         },
-        17.0,
+        17.0 * scale,
         shuffle_color,
         if shuffle {
             palette.accent_hover
@@ -889,7 +913,7 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
         id,
         slot(widths[1]),
         Icon::SkipBackFilled,
-        18.0,
+        18.0 * scale,
         dim,
         palette.text,
         hidden,
@@ -911,7 +935,7 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
         let mut cell = centered(ui, disc);
         theme::circle_spinner(
             &mut cell,
-            36.0,
+            disc_size,
             disc_fill,
             disc_glyph,
             &gettext(app.locale, "Loading…"),
@@ -928,7 +952,7 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
             id,
             disc,
             icon,
-            36.0,
+            disc_size,
             disc_fill,
             disc_hover,
             disc_glyph,
@@ -950,7 +974,7 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
         id,
         slot(widths[3]),
         Icon::SkipForwardFilled,
-        18.0,
+        18.0 * scale,
         dim,
         palette.text,
         hidden,
@@ -980,7 +1004,7 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
         id,
         slot(widths[4]),
         repeat_icon,
-        17.0,
+        17.0 * scale,
         repeat_color,
         if repeat == RepeatMode::Off {
             palette.text
@@ -994,11 +1018,19 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
     {
         app.actions.push(Action::CycleRepeat);
     }
+}
 
-    // Progress row, just below the buttons (disc bottom + 6px gap + half of
-    // the time text's line height).
-    let row_cy = cy + 31.0;
-    let slider_width = (region.width() - 120.0).clamp(120.0, 620.0);
+/// The song's position, the slider that seeks it, `slider_width` wide and
+/// centred on `center`, and its length.
+pub(super) fn progress_row(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    now: Option<&NowPlaying>,
+    center: egui::Pos2,
+    slider_width: f32,
+) {
+    let palette = app.palette;
+    let row_cy = center.y;
     let (position, duration) = now
         .map(|now| (now.position_ms, now.duration_ms))
         .unwrap_or((0, 0));
@@ -1011,7 +1043,7 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
     } else {
         palette.dim
     };
-    let slider_left = region.center().x - slider_width / 2.0;
+    let slider_left = center.x - slider_width / 2.0;
     ui.painter().text(
         pos2(slider_left - 8.0, row_cy),
         egui::Align2::RIGHT_CENTER,
@@ -1019,8 +1051,7 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
         theme::regular(11.5),
         time_color,
     );
-    let slider_rect =
-        Rect::from_center_size(pos2(region.center().x, row_cy), vec2(slider_width, 16.0));
+    let slider_rect = Rect::from_center_size(pos2(center.x, row_cy), vec2(slider_width, 16.0));
     // The slider fills its rectangle, as it did in a child Ui of its own;
     // the id that child took stays taken, so the bar's later ids keep.
     ui.skip_ahead_auto_ids(1);
@@ -1067,20 +1098,15 @@ fn full_screen_button_fits(room: f32) -> bool {
     room >= EXTRAS_WIDTH + 18.0 + theme::ICON_BUTTON_PAD + 6.0 + TRANSPORT_GAP
 }
 
+/// Whether the full screen player's button has room as well, with the full
+/// screen lyrics and Listening activity buttons both in place.
+fn full_screen_player_button_fits(room: f32) -> bool {
+    full_screen_button_fits(room - 2.0 * (18.0 + theme::ICON_BUTTON_PAD + 6.0))
+}
+
 fn extras(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, transport_right: f32) {
     let palette = app.palette;
     ui.spacing_mut().item_spacing.x = 6.0;
-    let volume = now
-        .map(|now| now.volume_percent)
-        .unwrap_or_else(|| crate::app::volume_to_percent(app.local.volume));
-    let shown = match app.volume_preview {
-        Some(fraction) => (fraction * 100.0).round() as u8,
-        None => volume,
-    };
-    // Some remote devices, such as a phone playing over Bluetooth, refuse
-    // volume changes from other apps: show their volume but don't offer to
-    // change it.
-    let adjustable = !app.soloist_waiting() && now.is_none_or(|now| now.can_set_volume);
     // The bar's last control, right of the volume, like Spotify's. It gives
     // way before anything else, once Listening activity has; **F** stays.
     let room = ui.max_rect().right() - transport_right;
@@ -1095,62 +1121,22 @@ fn extras(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, transport_
             app.actions.push(Action::SetLyricsFullscreen(!inside));
         }
     }
-    let controls = ui.add_enabled_ui(adjustable, |ui| {
-        match thin_slider(
+    // The full screen player's button is extra: it shows only with room for
+    // every other one, so it never takes another's place. **Shift+F** stays.
+    if full_screen_player_button_fits(room)
+        && theme::icon_button(
             ui,
-            &palette,
-            egui::Id::unique("volume-slider"),
-            &gettext(app.locale, "Volume (%)"),
-            shown as f32 / 100.0,
-            92.0,
-            Some(0.05),
-        ) {
-            SliderEvent::Dragging(value) => {
-                app.volume_preview = Some(value);
-                app.actions
-                    .push(Action::PreviewVolume((value * 100.0).round() as u8));
-            }
-            SliderEvent::Committed(value) => {
-                app.volume_preview = None;
-                app.actions
-                    .push(Action::SetVolume((value * 100.0).round() as u8));
-            }
-            SliderEvent::None => {}
-        }
-        let volume_icon = match shown {
-            0 => Icon::VolumeX,
-            1..=33 => Icon::Volume,
-            34..=66 => Icon::Volume1,
-            _ => Icon::Volume2,
-        };
-        if theme::icon_button(
-            ui,
-            volume_icon,
+            Icon::Disc,
             18.0,
             palette.secondary,
             palette.text,
-            &if shown == 0 {
-                gettext(app.locale, "Unmute")
-            } else {
-                gettext(app.locale, "Mute")
-            },
+            &gettext(app.locale, "Full screen player"),
         )
         .clicked()
-        {
-            app.actions.push(Action::ToggleMute);
-        }
-    });
-    if !adjustable {
-        ui.interact(
-            controls.response.rect,
-            egui::Id::unique("volume-fixed"),
-            egui::Sense::hover(),
-        )
-        .on_hover_text(gettext(
-            app.locale,
-            "This device's volume can't be changed from Spotifast",
-        ));
+    {
+        app.actions.push(Action::SetPlayerFullscreen(true));
     }
+    volume_control(app, ui, now);
     ui.add_space(4.0);
     let remote = now.is_some_and(|now| !now.local) && !app.targets_own_soloist();
     // Playing elsewhere, the button shows that device's own icon.
@@ -1243,6 +1229,78 @@ fn extras(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, transport_
         app.actions.push(Action::ToggleFriendsPanel);
     }
     stream_badge(app, ui, now, transport_right);
+}
+
+/// The volume slider and its mute button, laid out right to left.
+pub(super) fn volume_control(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>) {
+    let palette = app.palette;
+    let volume = now
+        .map(|now| now.volume_percent)
+        .unwrap_or_else(|| crate::app::volume_to_percent(app.local.volume));
+    let shown = match app.volume_preview {
+        Some(fraction) => (fraction * 100.0).round() as u8,
+        None => volume,
+    };
+    // Some remote devices, such as a phone playing over Bluetooth, refuse
+    // volume changes from other apps: show their volume but don't offer to
+    // change it.
+    let adjustable = !app.soloist_waiting() && now.is_none_or(|now| now.can_set_volume);
+    let controls = ui.add_enabled_ui(adjustable, |ui| {
+        match thin_slider(
+            ui,
+            &palette,
+            egui::Id::unique("volume-slider"),
+            &gettext(app.locale, "Volume (%)"),
+            shown as f32 / 100.0,
+            92.0,
+            Some(0.05),
+        ) {
+            SliderEvent::Dragging(value) => {
+                app.volume_preview = Some(value);
+                app.actions
+                    .push(Action::PreviewVolume((value * 100.0).round() as u8));
+            }
+            SliderEvent::Committed(value) => {
+                app.volume_preview = None;
+                app.actions
+                    .push(Action::SetVolume((value * 100.0).round() as u8));
+            }
+            SliderEvent::None => {}
+        }
+        let volume_icon = match shown {
+            0 => Icon::VolumeX,
+            1..=33 => Icon::Volume,
+            34..=66 => Icon::Volume1,
+            _ => Icon::Volume2,
+        };
+        if theme::icon_button(
+            ui,
+            volume_icon,
+            18.0,
+            palette.secondary,
+            palette.text,
+            &if shown == 0 {
+                gettext(app.locale, "Unmute")
+            } else {
+                gettext(app.locale, "Mute")
+            },
+        )
+        .clicked()
+        {
+            app.actions.push(Action::ToggleMute);
+        }
+    });
+    if !adjustable {
+        ui.interact(
+            controls.response.rect,
+            egui::Id::unique("volume-fixed"),
+            egui::Sense::hover(),
+        )
+        .on_hover_text(gettext(
+            app.locale,
+            "This device's volume can't be changed from Spotifast",
+        ));
+    }
 }
 
 fn stream_badge(app: &App, ui: &mut egui::Ui, now: Option<&NowPlaying>, transport_right: f32) {
@@ -1525,6 +1583,16 @@ mod player_bar_tint_tests {
     fn the_full_screen_button_goes_when_the_bar_is_tight() {
         assert!(full_screen_button_fits(320.0));
         assert!(!full_screen_button_fits(200.0));
+    }
+
+    /// The full screen player's button comes last and goes first.
+    #[test]
+    fn the_full_screen_player_button_never_takes_anothers_place() {
+        let narrowest = |fits: fn(f32) -> bool| (0..1000).find(|room| fits(*room as f32));
+        let lyrics = narrowest(full_screen_button_fits).unwrap();
+        let player = narrowest(full_screen_player_button_fits).unwrap();
+        let two_buttons = 2.0 * (18.0 + theme::ICON_BUTTON_PAD + 6.0);
+        assert!((player - lyrics) as f32 >= two_buttons - 1.0);
     }
 
     #[test]

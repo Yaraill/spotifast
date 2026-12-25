@@ -294,6 +294,10 @@ msgstr "Esci da schermo intero (Esc)"
 msgid "Full screen lyrics"
 msgstr "Testo a schermo intero"
 
+#: src/ui/player_bar.rs src/ui/keys.rs
+msgid "Full screen player"
+msgstr "Player a schermo intero"
+
 #: src/ui/player_bar.rs:1008
 msgid "Volume (%)"
 msgstr "Volume (%)"

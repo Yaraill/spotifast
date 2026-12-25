@@ -290,6 +290,10 @@ msgstr "全画面表示を終了 (Esc)"
 msgid "Full screen lyrics"
 msgstr "歌詞を全画面表示"
 
+#: src/ui/player_bar.rs src/ui/keys.rs
+msgid "Full screen player"
+msgstr "プレーヤーを全画面表示"
+
 #: src/ui/player_bar.rs:1008
 msgid "Volume (%)"
 msgstr "音量 (%)"

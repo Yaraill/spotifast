@@ -290,6 +290,10 @@ msgstr "전체 화면 종료 (Esc)"
 msgid "Full screen lyrics"
 msgstr "전체 화면 가사"
 
+#: src/ui/player_bar.rs src/ui/keys.rs
+msgid "Full screen player"
+msgstr "전체 화면 플레이어"
+
 #: src/ui/player_bar.rs:1008
 msgid "Volume (%)"
 msgstr "볼륨 (%)"

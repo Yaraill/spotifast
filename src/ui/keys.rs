@@ -208,17 +208,25 @@ pub fn handle_keys(app: &mut App, ctx: &egui::Context) {
             }
             key(Modifiers::NONE, Key::L, Action::ToggleLyricsPanel);
             key(Modifiers::NONE, Key::Slash, Action::FocusSearch);
+            // Before plain F, which would take it.
+            key(
+                Modifiers::SHIFT,
+                Key::F,
+                Action::SetPlayerFullscreen(!app.player_fullscreen),
+            );
             key(
                 Modifiers::NONE,
                 Key::F,
                 if app.milkdrop_framed() {
                     Action::MilkdropFullscreen
                 } else {
-                    Action::SetLyricsFullscreen(app.lyrics_fullscreen.is_none())
+                    Action::SetLyricsFullscreen(
+                        app.lyrics_fullscreen.is_none() || app.player_fullscreen,
+                    )
                 },
             );
             #[cfg(feature = "milkdrop")]
-            if app.lyrics_fullscreen.is_some() {
+            if app.lyrics_fullscreen.is_some() && !app.player_fullscreen {
                 key(Modifiers::NONE, Key::V, Action::ToggleLyricsMilkdrop);
                 if app.milkdrop_behind_lyrics() {
                     key(Modifiers::NONE, Key::N, Action::MilkdropEffect(1));
@@ -500,6 +508,7 @@ pub fn shortcuts(locale: Locale) -> Vec<(Cow<'static, str>, Cow<'static, str>)> 
         (keys("Q"), gettext(locale, "Show the queue")),
         (keys("L"), gettext(locale, "Show the lyrics")),
         (keys("F"), gettext(locale, "Full screen lyrics")),
+        (keys("Shift+F"), gettext(locale, "Full screen player")),
         #[cfg(feature = "milkdrop")]
         (
             keys("V"),
@@ -1038,7 +1047,29 @@ mod tests {
             format!("{:?}", [Action::SetLyricsFullscreen(false)]),
             "F leaves lyrics full screen"
         );
+        assert_eq!(
+            press(&mut app, Key::F, Modifiers::SHIFT),
+            format!("{:?}", [Action::SetPlayerFullscreen(true)]),
+            "Shift+F goes from the lyrics to the player"
+        );
+        app.player_fullscreen = true;
+        assert_eq!(
+            press(&mut app, Key::F, Modifiers::NONE),
+            format!("{:?}", [Action::SetLyricsFullscreen(true)]),
+            "F goes from the player to the lyrics"
+        );
+        assert_eq!(
+            press(&mut app, Key::F, Modifiers::SHIFT),
+            format!("{:?}", [Action::SetPlayerFullscreen(false)]),
+            "Shift+F leaves the player"
+        );
+        app.player_fullscreen = false;
         app.lyrics_fullscreen = None;
+        assert_eq!(
+            press(&mut app, Key::F, Modifiers::SHIFT),
+            format!("{:?}", [Action::SetPlayerFullscreen(true)]),
+            "Shift+F enters the full screen player"
+        );
         assert_eq!(
             press(&mut app, Key::Backspace, Modifiers::NONE),
             format!("{:?}", [Action::Back]),

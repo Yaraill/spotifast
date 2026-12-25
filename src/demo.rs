@@ -1997,6 +1997,11 @@ pub fn apply_flags(app: &mut App, page: Option<&str>, show: Option<&str>) {
                 app.show_lyrics_panel = true;
                 app.lyrics_fullscreen = Some(false);
             }
+            // The full screen player, drawn in the window as it is.
+            "player-fullscreen" => {
+                app.lyrics_fullscreen = Some(false);
+                app.player_fullscreen = true;
+            }
             // Emoji in titles, artists, playlist names and lyrics: joined
             // sequences, skin tones, flags and keycaps. Give it after
             // `lyrics` to put emoji in the words too.
@@ -5361,6 +5366,44 @@ mod tests {
 
     fn frame(ctx: &egui::Context, app: &mut App) {
         frame_events(ctx, app, Vec::new());
+    }
+
+    /// The full screen player shows its controls at first, hides them and
+    /// the pointer once the pointer rests, and brings them back when it
+    /// moves. A paused song keeps them.
+    #[test]
+    fn the_full_screen_players_controls_follow_the_pointer() {
+        let (ctx, mut app) = accessible_app("full-screen-player");
+        app.backend.set_offline(true);
+        populate(&mut app);
+        apply_flags(&mut app, None, Some("player-fullscreen"));
+        let run = |app: &mut App, time: f64, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                time: Some(time),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| app.frame_ui(ui));
+            output.textures_delta.clear();
+            let tree = output.platform_output.accesskit_update.unwrap();
+            for name in ["Leave full screen (Esc)", "Full screen lyrics", "Next"] {
+                accessible_node(&tree, name, egui::accesskit::Role::Button);
+            }
+            output.platform_output.cursor_icon != egui::CursorIcon::None
+        };
+        assert!(app.now_playing().is_some_and(|now| now.playing));
+        assert!(run(&mut app, 100.0, Vec::new()), "shown on opening");
+        assert!(run(&mut app, 102.0, Vec::new()));
+        assert!(!run(&mut app, 104.0, Vec::new()), "gone once at rest");
+        let moved = vec![egui::Event::PointerMoved(egui::pos2(300.0, 300.0))];
+        assert!(run(&mut app, 105.0, moved), "back with the pointer");
+        assert!(!run(&mut app, 109.0, Vec::new()));
+        assert!(app.player_fullscreen);
+        app.backend.shutdown();
     }
 
     /// Where a line of lyrics was drawn, in a frame of full screen lyrics.

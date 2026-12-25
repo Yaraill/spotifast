@@ -290,6 +290,10 @@ msgstr "退出全屏 (Esc)"
 msgid "Full screen lyrics"
 msgstr "全屏歌词"
 
+#: src/ui/player_bar.rs src/ui/keys.rs
+msgid "Full screen player"
+msgstr "全屏播放器"
+
 #: src/ui/player_bar.rs:1008
 msgid "Volume (%)"
 msgstr "音量 (%)"

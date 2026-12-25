@@ -294,6 +294,10 @@ msgstr "Quitter le plein écran (Esc)"
 msgid "Full screen lyrics"
 msgstr "Paroles en plein écran"
 
+#: src/ui/player_bar.rs src/ui/keys.rs
+msgid "Full screen player"
+msgstr "Lecteur en plein écran"
+
 #: src/ui/player_bar.rs:1008
 msgid "Volume (%)"
 msgstr "Volume (%)"
