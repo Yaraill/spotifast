@@ -1505,6 +1505,55 @@ pub fn circle_spinner(
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::Role::ProgressIndicator, ui.is_enabled(), tooltip)
     });
+    paint_circle_spinner(ui, rect, &response, diameter, fill, spin);
+    if tooltip.is_empty() {
+        response
+    } else {
+        response.on_hover_text(tooltip)
+    }
+}
+
+/// A clickable loading disc in the same cell as the play/pause button.
+pub fn circle_spinner_in_cell(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    cell: Rect,
+    diameter: f32,
+    [fill, fill_hover]: [Color32; 2],
+    spin: Color32,
+    tooltip: &str,
+) -> Response {
+    use egui::emath::GuiRounding as _;
+    let cell = cell.round_ui();
+    let rect = egui::Align2::CENTER_CENTER
+        .align_size_within_rect(Vec2::splat(diameter), cell)
+        .round_ui();
+    let response = ui.interact(cell, id, Sense::click());
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tooltip));
+    let fill = if response.hovered() { fill_hover } else { fill };
+    if !ui.is_rect_visible(rect) {
+        // Keep the spinner child's automatic ID reserved when clipped.
+        ui.skip_ahead_auto_ids(1);
+    }
+    paint_circle_spinner(ui, rect, &response, diameter, fill, spin);
+    focus_ring(ui, &response);
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if tooltip.is_empty() {
+        response
+    } else {
+        response.on_hover_text(tooltip)
+    }
+}
+
+fn paint_circle_spinner(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    response: &Response,
+    diameter: f32,
+    fill: Color32,
+    spin: Color32,
+) {
     let strength = spinner_strength(ui.ctx(), response.id.with("spinner-strength"));
     if ui.is_rect_visible(rect) {
         ui.painter()
@@ -1513,11 +1562,6 @@ pub fn circle_spinner(
             egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
         ));
         spinner(&mut child, diameter * 0.55, spin.gamma_multiply(strength));
-    }
-    if tooltip.is_empty() {
-        response
-    } else {
-        response.on_hover_text(tooltip)
     }
 }
 

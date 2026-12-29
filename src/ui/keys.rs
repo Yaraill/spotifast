@@ -15,7 +15,11 @@ pub(super) const fn platform_shortcut<'a>(ctrl: &'a str, cmd: &'a str) -> &'a st
 pub(super) const SIDEBAR_SHORTCUT: &str = platform_shortcut("Ctrl+B", "Cmd+B");
 pub(super) const QUIT_SHORTCUT: &str = platform_shortcut("Ctrl+Q", "Cmd+Q");
 pub(super) const WINAMP_SHORTCUT: &str = platform_shortcut("Ctrl+M", "Cmd+Shift+M");
+#[cfg(feature = "milkdrop")]
 pub(super) const MILKDROP_SHORTCUT: &str = platform_shortcut("Ctrl+Shift+K", "Cmd+Shift+K");
+// The mini player's menus reference this tooltip even without MilkDrop.
+#[cfg(not(feature = "milkdrop"))]
+pub(super) const MILKDROP_SHORTCUT: &str = "";
 pub(super) const PALETTE_SHORTCUT: &str = platform_shortcut("Ctrl+K", "Cmd+K");
 
 const HORIZONTAL_SCROLL_RECTS_ID: &str = "spotifast-hscroll-rects";
@@ -107,6 +111,13 @@ pub fn handle_keys(app: &mut App, ctx: &egui::Context) {
                 matches!(event, egui::Event::Key { key: Key::Q, pressed: true, modifiers, .. }
                     if modifiers.shift_only())
             });
+        // Without MilkDrop, don't let egui treat Ctrl+Shift+K as Ctrl+K.
+        #[cfg(not(feature = "milkdrop"))]
+        let palette_can_open = palette_can_open
+            && !input.events.iter().any(|event| {
+                matches!(event, egui::Event::Key { key: Key::K, pressed: true, modifiers, .. }
+                    if modifiers.shift)
+            });
         let mut key = |modifiers: Modifiers, key: Key, action: Action| {
             if input.consume_key(modifiers, key) {
                 actions.push(action);
@@ -166,6 +177,7 @@ pub fn handle_keys(app: &mut App, ctx: &egui::Context) {
             key(Modifiers::COMMAND, Key::M, Action::ToggleWinampWindow);
         }
         // Winamp's key for starting and stopping the visualisation plug-in.
+        #[cfg(feature = "milkdrop")]
         key(
             Modifiers::COMMAND | Modifiers::SHIFT,
             Key::K,
@@ -616,21 +628,27 @@ pub fn shortcuts(locale: Locale) -> Vec<(Cow<'static, str>, Cow<'static, str>)> 
             gettext(locale, "Go to the playing album"),
         ),
         (keys(WINAMP_SHORTCUT), gettext(locale, "Mini player")),
+        #[cfg(feature = "milkdrop")]
         (
             keys(MILKDROP_SHORTCUT),
             gettext(locale, "MilkDrop, under the mini player"),
         ),
+        #[cfg(feature = "milkdrop")]
         (
             // Translators: Keep the key name F. Translate "or" and "double-click".
             gettext(locale, "F  or  double-click"),
             gettext(locale, "MilkDrop: fill the screen"),
         ),
+        #[cfg(feature = "milkdrop")]
         (keys("→  /  N"), gettext(locale, "MilkDrop: next preset")),
+        #[cfg(feature = "milkdrop")]
         (
             keys("←  /  P"),
             gettext(locale, "MilkDrop: previous preset"),
         ),
+        #[cfg(feature = "milkdrop")]
         (keys("L"), gettext(locale, "MilkDrop: keep this preset")),
+        #[cfg(feature = "milkdrop")]
         (
             keys("Esc"),
             gettext(locale, "MilkDrop: leave full screen, or close"),
@@ -868,19 +886,29 @@ mod tests {
     #[test]
     fn shortcut_constants_name_the_platform_modifier() {
         let expected = if cfg!(target_os = "macos") {
-            ["Cmd+B", "Cmd+Q", "Cmd+Shift+M", "Cmd+Shift+K"]
+            ["Cmd+B", "Cmd+Q", "Cmd+Shift+M"]
         } else {
-            ["Ctrl+B", "Ctrl+Q", "Ctrl+M", "Ctrl+Shift+K"]
+            ["Ctrl+B", "Ctrl+Q", "Ctrl+M"]
         };
+        assert_eq!([SIDEBAR_SHORTCUT, QUIT_SHORTCUT, WINAMP_SHORTCUT], expected);
+        #[cfg(feature = "milkdrop")]
         assert_eq!(
-            [
-                SIDEBAR_SHORTCUT,
-                QUIT_SHORTCUT,
-                WINAMP_SHORTCUT,
-                MILKDROP_SHORTCUT,
-            ],
-            expected
+            MILKDROP_SHORTCUT,
+            if cfg!(target_os = "macos") {
+                "Cmd+Shift+K"
+            } else {
+                "Ctrl+Shift+K"
+            }
         );
+    }
+
+    #[test]
+    fn shortcut_dialog_lists_milkdrop_controls_only_when_available() {
+        let count = shortcuts(Locale::English)
+            .iter()
+            .filter(|(_, description)| description.starts_with("MilkDrop"))
+            .count();
+        assert_eq!(count, if cfg!(feature = "milkdrop") { 6 } else { 0 });
     }
 
     #[test]
@@ -1059,6 +1087,9 @@ mod tests {
             format!("{:?}", [Action::FocusSearch]),
             "the search shortcut is not taken by plain F"
         );
+        #[cfg(not(feature = "milkdrop"))]
+        assert_eq!(press(&mut app, Key::K, shift), "[]");
+        #[cfg(feature = "milkdrop")]
         assert_eq!(
             press(&mut app, Key::K, shift),
             format!("{:?}", [Action::ToggleWinampMilkdrop]),

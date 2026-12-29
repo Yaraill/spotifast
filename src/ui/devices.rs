@@ -260,6 +260,11 @@ fn output_picker(app: &mut App, ui: &mut egui::Ui) {
     let current_name = current
         .as_deref()
         .map(|saved| saved_output_name(saved, listed).to_string());
+    let (route_line, detail_line) = audio_status_lines(app);
+    let subtitle = format!(
+        "{} · {detail_line}",
+        current_name.as_deref().unwrap_or(&system_default)
+    );
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label.as_ref()));
     if response.hovered() {
@@ -286,10 +291,11 @@ fn output_picker(app: &mut App, ui: &mut egui::Ui) {
         rect.left() + 48.0,
         rect.right() - 36.0,
         rect.center().y + 9.0,
-        current_name.as_deref().unwrap_or(&system_default),
+        &subtitle,
         theme::regular(12.0),
         palette.secondary,
     );
+    let response = response.on_hover_text(format!("{route_line}\n{detail_line}"));
     if open {
         Icon::ChevronUp
     } else {
@@ -617,6 +623,9 @@ pub fn popup(app: &mut App, ctx: &egui::Context) {
                 );
                 if app.local_ready && !hide_builtin {
                     output_picker(app, ui);
+                } else {
+                    super::widgets::picker_separator(ui, &palette);
+                    audio_status_summary(app, ui);
                 }
             });
         });
@@ -631,6 +640,98 @@ pub fn popup(app: &mut App, ctx: &egui::Context) {
     if clicked_outside {
         app.show_devices = false;
     }
+}
+
+/// Compact read-only summary of the active player, output route, crossfade,
+/// and visualizer tap source. Never claims a delivered lossless format that
+/// Soloist does not report.
+fn audio_status_lines(app: &App) -> (String, String) {
+    let locale = app.locale;
+    let tr = locale == crate::i18n::Locale::Turkish;
+    let off = if tr { "Kapalı" } else { "Off" };
+    let system_default = gettext(locale, "System default").into_owned();
+    let listed = app.output_devices.get().map_or(&[][..], Vec::as_slice);
+
+    let (engine, output) = if app.targets_own_soloist() {
+        ("Soloist".to_owned(), system_default)
+    } else if matches!(app.target(), crate::app::Target::Local) {
+        let engine = if tr {
+            "Yerleşik oynatıcı"
+        } else {
+            "Built-in player"
+        };
+        let output = app
+            .settings
+            .audio_device
+            .as_deref()
+            .map(|saved| saved_output_name(saved, listed).to_owned())
+            .unwrap_or(system_default);
+        (engine.to_owned(), output)
+    } else {
+        let active_id = match app.target() {
+            crate::app::Target::Remote(id) => id,
+            crate::app::Target::Local => None,
+        };
+        let name = active_id
+            .as_deref()
+            .and_then(|id| {
+                app.devices
+                    .iter()
+                    .find(|d| d.id.as_deref() == Some(id))
+                    .map(|d| d.name.clone())
+            })
+            .unwrap_or_else(|| "Spotify Connect".to_owned());
+        ("Spotify Connect".to_owned(), name)
+    };
+
+    let crossfade_label = gettext(locale, "Crossfade");
+    let crossfade_value = if app.settings.crossfade_secs > 0
+        && (matches!(app.target(), crate::app::Target::Local) || app.targets_own_soloist())
+    {
+        format!("{} s", app.settings.crossfade_secs)
+    } else {
+        off.to_owned()
+    };
+
+    let vis_label = gettext(locale, "Visualisation");
+    let vis_value = if app.targets_own_soloist() {
+        if app.soloist_audio {
+            if tr {
+                "Soloist yakalama"
+            } else {
+                "Soloist capture"
+            }
+        } else {
+            off
+        }
+    } else if matches!(app.target(), crate::app::Target::Local) {
+        "Post-EQ"
+    } else {
+        off
+    };
+
+    (
+        format!("{engine} · {output}"),
+        format!("{crossfade_label}: {crossfade_value} · {vis_label}: {vis_value}"),
+    )
+}
+
+fn audio_status_summary(app: &App, ui: &mut egui::Ui) {
+    let palette = app.palette;
+    let (route_line, detail_line) = audio_status_lines(app);
+    let compact = format!("{route_line} · {detail_line}");
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 16.0), Sense::hover());
+    let painter = ui.painter().with_clip_rect(rect);
+    crate::bidi::paint_line(
+        &painter,
+        rect.left() + 6.0,
+        rect.right() - 6.0,
+        rect.center().y,
+        &compact,
+        theme::regular(11.0),
+        palette.secondary,
+    );
+    response.on_hover_text(format!("{route_line}\n{detail_line}"));
 }
 
 #[cfg(test)]
@@ -739,5 +840,53 @@ mod tests {
             !receiver_is_listed(&receiver, &[device]),
             "two identities may have the same name"
         );
+    }
+
+    #[test]
+    fn audio_status_lines_reflect_engine_crossfade_and_visualizer_source() {
+        let waker = crate::backend::Waker::default();
+        let root = std::env::temp_dir().join(format!(
+            "spotifast-devices-status-{}",
+            std::process::id()
+        ));
+        let settings = crate::settings::Settings {
+            crossfade_secs: 4,
+            ..crate::settings::Settings::default()
+        };
+        let mut app = App::new(
+            &waker,
+            crate::paths::AppDirs {
+                config: root.join("c"),
+                state: root.join("s"),
+                cache: root.join("a"),
+            },
+            settings,
+            crate::app::AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+                autostart: false,
+            },
+        );
+        app.local_ready = true;
+        let (route, detail) = audio_status_lines(&app);
+        assert!(route.contains("Built-in player"));
+        assert!(detail.contains("4 s"));
+        assert!(detail.contains("Post-EQ"));
+
+        app.settings.soloist_enabled = true;
+        app.soloist_device_id = Some("own".into());
+        app.selected_device = Some("own".into());
+        app.soloist_audio = true;
+        let (route, detail) = audio_status_lines(&app);
+        assert!(route.contains("Soloist"));
+        assert!(detail.contains("Soloist capture"));
+
+        app.soloist_audio = false;
+        let (_, detail) = audio_status_lines(&app);
+        assert!(detail.contains("Off"));
+
+        app.backend.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

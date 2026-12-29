@@ -2592,6 +2592,20 @@ mod tests {
             tapped.iter().any(|s| s.abs() > 0.4),
             "visualiser tap still receives pre-volume crossfade mix at zero volume"
         );
+        assert_eq!(tap.window(128, crate::vis::LAG), tapped);
+
+        // A short final block at the device rate is already at speaker time.
+        render.configure(48_000, 2);
+        let (mixer, _) = made.lock().unwrap().take().unwrap();
+        mixer.add(rodio::buffer::SamplesBuffer::new(
+            2,
+            48_000,
+            vec![0.25; 514],
+        ));
+        render.render(&mut out[..514]);
+        let mut samples = [0.0; 257];
+        tap.window_into(&mut samples, crate::vis::LAG);
+        assert_eq!(samples, [0.25; 257]);
     }
 
     #[test]

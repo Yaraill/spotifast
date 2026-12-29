@@ -850,6 +850,21 @@ fn title_bar(app: &mut App, view: &mut View, ctx: &egui::Context, focused: bool)
     }
 }
 
+#[cfg(not(feature = "milkdrop"))]
+const _: () = assert!(super::keys::MILKDROP_SHORTCUT.is_empty());
+
+#[cfg(feature = "milkdrop")]
+fn milkdrop_checkbox(app: &mut App, ui: &mut Ui) {
+    let mut milkdrop = app.settings.milkdrop_open;
+    if ui
+        .checkbox(&mut milkdrop, "MilkDrop")
+        .on_hover_text(super::keys::MILKDROP_SHORTCUT)
+        .clicked()
+    {
+        app.actions.push(Action::ToggleWinampMilkdrop);
+    }
+}
+
 /// The menu behind a right-click on the title bar and the O of the
 /// clutter bar, sized to the skin so it fits inside the window.
 fn options_menu(app: &mut App, ui: &mut Ui, unit: f32) {
@@ -887,14 +902,8 @@ fn options_menu(app: &mut App, ui: &mut Ui, unit: f32) {
             app.actions.push(Action::SetWinampTaskbar(visible));
         }
     }
-    let mut milkdrop = app.settings.milkdrop_open;
-    if ui
-        .checkbox(&mut milkdrop, "MilkDrop")
-        .on_hover_text(super::keys::MILKDROP_SHORTCUT)
-        .clicked()
-    {
-        app.actions.push(Action::ToggleWinampMilkdrop);
-    }
+    #[cfg(feature = "milkdrop")]
+    milkdrop_checkbox(app, ui);
     if ui
         .button(gettext(locale, "Choose a skin").as_ref())
         .clicked()
@@ -1093,14 +1102,10 @@ fn clutter_bar(app: &mut App, view: &mut View, now: Option<&NowPlaying>) {
                 app.actions.push(Action::SetVisualiser(mode));
             }
         }
-        ui.separator();
-        let mut milkdrop = app.settings.milkdrop_open;
-        if ui
-            .checkbox(&mut milkdrop, "MilkDrop")
-            .on_hover_text(super::keys::MILKDROP_SHORTCUT)
-            .clicked()
+        #[cfg(feature = "milkdrop")]
         {
-            app.actions.push(Action::ToggleWinampMilkdrop);
+            ui.separator();
+            milkdrop_checkbox(app, ui);
         }
     });
 }
@@ -1133,13 +1138,12 @@ fn visualiser(app: &mut App, view: &mut View, now: Option<&NowPlaying>, area: Ar
     let sounding = app.visualizer_sounding(now);
     match mode {
         VisMode::Bars => {
-            let samples = if sounding {
+            let mut samples = [0.0; vis::FFT_SAMPLES];
+            if sounding {
                 app.winamp
                     .tap
-                    .window(vis::FFT_SAMPLES, app.visualizer_lag())
-            } else {
-                vec![0.0; vis::FFT_SAMPLES]
-            };
+                    .window_into(&mut samples, app.visualizer_lag());
+            }
             let bars = app.winamp.analyser.step(&samples, Instant::now());
             let stride = area.width / vis::BARS as u32;
             for (index, bar) in bars.iter().enumerate() {
@@ -1161,13 +1165,12 @@ fn visualiser(app: &mut App, view: &mut View, now: Option<&NowPlaying>, area: Ar
             sounding || !app.winamp.analyser.settled()
         }
         VisMode::Scope => {
-            let samples = if sounding {
+            let mut samples = [0.0; vis::SCOPE_SAMPLES];
+            if sounding {
                 app.winamp
                     .tap
-                    .window(vis::SCOPE_SAMPLES, app.visualizer_lag())
-            } else {
-                vec![0.0; vis::SCOPE_SAMPLES]
-            };
+                    .window_into(&mut samples, app.visualizer_lag());
+            }
             let rows = vis::scope(&samples);
             let columns = area.width.min(vis::COLUMNS as u32);
             let mut last = row_at(rows[0]);

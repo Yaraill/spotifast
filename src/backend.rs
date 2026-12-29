@@ -3184,48 +3184,15 @@ impl Worker {
                 Command::CheckForUpdates { manual, source } => {
                     self.check_for_updates(manual, source)
                 }
-                Command::DownloadUpdate { release, source } => {
-                    let proxy = self.engine_config.proxy.clone();
-                    let events = self.events.clone();
-                    let waker = self.waker.clone();
-                    tokio::task::spawn_blocking(move || {
-                        let result = crate::updates::updater(&proxy).and_then(|updater| {
-                            let updater = updater.with_source(source);
-                            let result = updater.download(&release, |received, total| {
-                                let _ = events.send(Event::UpdateProgress { received, total });
-                                waker.wake();
-                            });
-                            // A release that doesn't sign this copy's download
-                            // is out all the same: say how to get it instead.
-                            if let Err(error) = &result
-                                && let Some(reason) =
-                                    error.downcast_ref::<crate::updates::Unsupported>()
-                            {
-                                let notice =
-                                    crate::updates::notice(&updater, reason, &release.version);
-                                let _ = events.send(Event::UpdateSupport(Err(notice)));
-                            }
-                            result
-                        });
-                        let result = result.map(Box::new).map_err(|error| format!("{error:#}"));
-                        let _ = events.send(Event::UpdateDownloaded(result));
-                        waker.wake();
-                    });
+                Command::DownloadUpdate { .. } => {
+                    self.emit(Event::UpdateDownloaded(Err(
+                        "Spotifast Plus does not download upstream binaries.".into(),
+                    )));
                 }
-                Command::InstallUpdate {
-                    prepared,
-                    arguments,
-                } => {
-                    let proxy = self.engine_config.proxy.clone();
-                    let events = self.events.clone();
-                    let waker = self.waker.clone();
-                    tokio::task::spawn_blocking(move || {
-                        let result = crate::updates::updater(&proxy)
-                            .and_then(|updater| updater.handoff(*prepared, arguments))
-                            .map_err(|error| format!("{error:#}"));
-                        let _ = events.send(Event::UpdateInstalling(result));
-                        waker.wake();
-                    });
+                Command::InstallUpdate { .. } => {
+                    self.emit(Event::UpdateInstalling(Err(
+                        "Spotifast Plus does not install upstream binaries.".into(),
+                    )));
                 }
                 Command::Lyrics(request) => self.fetch_lyrics(*request),
                 Command::Rootlist => self.fetch_rootlist(),

@@ -502,57 +502,14 @@ random token). Use the command rather than the channel itself.
 
 ## Updates
 
-The Windows installer, Mac app, AppImage, and portable Windows and Linux
-downloads update themselves. When Spotifast finds a new release, it
-downloads it in the background (not on a metered connection or without
-internet) and the green button at the top reads **Update ready**. Click it
-and choose **Restart to update** to install it now; otherwise it installs
-the next time Spotifast starts, before its window opens, and the new
-version opens in its place. Nothing restarts while you listen.
+Spotifast Plus shows a notification when a new upstream Spotifast release is
+available. Open **Release notes** in the notification to read what changed on
+GitHub. Any download or installation of upstream binaries happens outside
+the app.
 
-Turn **Update automatically** off under **Settings > Updates** to decide each time: the green
-update button then downloads a release when you click it. A new major
-version always asks first. So does going back: if you install an older
-version than one you ran before, Spotifast still shows the newer releases
-but installs none of them on its own until one newer than the version you
-left comes out. Closing the update window keeps a download running. You can
-also check for a new release from Settings, or on macOS from the
-application menu.
-**Release notes** in **Settings > About** opens the GitHub release page of
-the version you are running, to read what changed.
-
-Spotifast checks each download before installing it. An interrupted or damaged
-download leaves the running app alone, and a failed startup restores the
-previous installation. Updates keep your settings and sign-ins. On macOS,
-move Spotifast to Applications before updating it.
-
-Package-managed installations update through their package manager,
-including Homebrew, Flatpak, apt, dnf, zypper, pacman, Nix, and Cargo. They still
-show the green update button when a new release is out, once Spotifast has
-checked the release's signature. Its window says how this copy was
-installed and shows the command that updates it, with a **Copy** button;
-Spotifast never runs it for you:
-
-| Installed from | Command shown |
-| --- | --- |
-| AUR | `yay -Syu` (or `paru -Syu`) with the package you installed, such as `spotifast-bin` |
-| Homebrew | `brew upgrade --cask spotifast` |
-| Spotifast's package repository | `sudo apt update && sudo apt install --only-upgrade spotifast`, `sudo dnf upgrade --refresh spotifast` or `sudo zypper refresh && sudo zypper update spotifast` |
-| A downloaded DEB or RPM package, or the retired Fedora COPR | `curl -fsSL https://spotifast.rocks/install \| sh`, which adds the package repository and updates Spotifast from it |
-| The release's Flatpak | `flatpak install --user` with the new bundle, after **Download from GitHub** |
-| Nix profile | `nix profile upgrade` with its element |
-| Cargo | `cargo install` with the crate, or with its repository address |
-
-On NixOS or with Home Manager, update it the way you installed it. Other
-installations use the [Download page](/download/). Portable archives
-identify themselves with `spotifast-portable.txt`. On Windows, a portable
-copy keeps its settings, state and caches in the `spotifast-data` folder
-next to it, which updates leave as it is (see
-[portable copies](/settings-and-files/#portable-copies)). The AppImage
-updates itself when you own it and can write to its folder, such as
-`~/Applications`; one in a system folder or someone else's says so and
-links to the release instead. AppImage updaters such as AppImageUpdate and
-Gear Lever work as well, from the update information inside it.
+To check manually, choose **Check for updates** under **Settings > About** or
+from the application menu on macOS. Under **Settings > About**, **Release
+notes** opens the GitHub release page for the version you are running.
 
 ## Library order
 

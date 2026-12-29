@@ -34,13 +34,21 @@ const SEARCH_FLOOR: f32 = 130.0;
 // After the badges collapse, a right panel can leave less than 130 points.
 // Keep the original 80-point minimum inside the page's own toolbar.
 const SEARCH_MIN: f32 = 80.0;
-/// Everything at the right end whose width never changes: the page padding,
-/// the avatar, the gap the account menu leaves, the four icon buttons in a
-/// zero-spacing cluster (their 12 px hit padding already spaces glyphs apart),
-/// and the single gap before the cluster. The spinner and the badges are
-/// measured on top of it because they come and go.
-const RIGHT_CONTROLS_WIDTH: f32 =
-    super::widgets::PAGE_PADDING + AVATAR_SIZE + 4.0 + ITEM_SPACING + 4.0 * ICON_BUTTON_SIZE;
+const MILKDROP_BUTTON_WIDTH: f32 = if cfg!(feature = "milkdrop") {
+    ICON_BUTTON_SIZE
+} else {
+    0.0
+};
+
+/// The right end with all its buttons: page padding, the avatar, the account
+/// menu gap, and the icon cluster with its leading gap. The spinner and the
+/// badges are measured separately as they come and go.
+const RIGHT_CONTROLS_WIDTH: f32 = super::widgets::PAGE_PADDING
+    + AVATAR_SIZE
+    + 4.0
+    + ITEM_SPACING
+    + 3.0 * ICON_BUTTON_SIZE
+    + MILKDROP_BUTTON_WIDTH;
 
 /// What precedes the field until the bar has drawn once: the page padding,
 /// the back and forward buttons and the gaps after them.
@@ -124,7 +132,7 @@ fn topbar_fit(room: f32, controls: f32, labelled: f32, icons: f32) -> TopbarFit 
 const YIELDING: [Yielding; 8] = [
     Yielding::Settings,
     Yielding::WhatsNew,
-    Yielding::Visualizer,
+    Yielding::Milkdrop,
     Yielding::Friends,
     Yielding::Spinner,
     Yielding::Device,
@@ -136,7 +144,7 @@ const YIELDING: [Yielding; 8] = [
 enum Yielding {
     Settings,
     WhatsNew,
-    Visualizer,
+    Milkdrop,
     Friends,
     Spinner,
     Device,
@@ -397,12 +405,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             } else {
                 ICON_BUTTON_SIZE + 4.0
             };
-            let controls = RIGHT_CONTROLS_WIDTH
-                - if !app.visualizers_available() {
-                    ICON_BUTTON_SIZE
-                } else {
-                    0.0
-                }
+            let milkdrop_width = if app.visualizers_available() {
+                MILKDROP_BUTTON_WIDTH
+            } else {
+                0.0
+            };
+            let controls = RIGHT_CONTROLS_WIDTH - (MILKDROP_BUTTON_WIDTH - milkdrop_width)
                 + offline_width
                 + if busy {
                     SPINNER_SIZE + ITEM_SPACING
@@ -419,9 +427,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             let button = ICON_BUTTON_SIZE;
             let widths = YIELDING.map(|control| match control {
                 Yielding::Settings | Yielding::WhatsNew | Yielding::Friends => button,
-                Yielding::Visualizer if app.visualizers_available() => button,
+                Yielding::Milkdrop => milkdrop_width,
                 Yielding::Spinner if busy => SPINNER_SIZE + ITEM_SPACING,
-                Yielding::Visualizer | Yielding::Spinner => 0.0,
+                Yielding::Spinner => 0.0,
                 Yielding::Device => device_width(false),
                 Yielding::Update => update_width(false),
                 Yielding::Offline => offline_width,
@@ -738,8 +746,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     ));
                 }
                 ui.add_space(4.0);
-                // Keep zero gap between adjacent icon buttons so 4 buttons fit cleanly
-                // alongside collapsed badges at minimum window width (12 px glyph gap via button padding).
+                // Button padding already leaves 12 px between glyphs.
                 ui.spacing_mut().item_spacing.x = 0.0;
                 if shows(Yielding::Settings)
                     && theme::icon_button(
@@ -784,8 +791,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                         }
                     }
                 }
-                if app.visualizers_available()
-                    && shows(Yielding::Visualizer)
+                #[cfg(feature = "milkdrop")]
+                if milkdrop_width > 0.0
+                    && shows(Yielding::Milkdrop)
                     && theme::icon_button(
                         ui,
                         Icon::AudioLines,
@@ -964,9 +972,18 @@ mod topbar_fit_tests {
     fn a_bar_below_its_least_width_leaves_out_what_does_not_fit() {
         let button = ICON_BUTTON_SIZE;
         let spinner = SPINNER_SIZE + ITEM_SPACING;
-        let widths = [button, button, button, button, spinner, CHIP, CHIP, 0.0];
+        let milkdrop = if cfg!(feature = "milkdrop") {
+            button
+        } else {
+            0.0
+        };
+        let widths = [button, button, milkdrop, button, spinner, CHIP, CHIP, 0.0];
         let all: f32 = widths.iter().sum();
         let needed = least_width_after(0.0);
+        assert_eq!(
+            needed - all,
+            crate::ui::widgets::PAGE_PADDING + AVATAR_SIZE + 4.0 + ITEM_SPACING + SEARCH_MIN
+        );
         assert_eq!(controls_to_drop(needed, needed, widths), 0);
         assert_eq!(controls_to_drop(needed - 1.0, needed, widths), 1);
         assert_eq!(controls_to_drop(needed - 35.0, needed, widths), 2);

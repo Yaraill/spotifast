@@ -3897,6 +3897,7 @@ mod tests {
             std::iter::repeat_n(
                 crate::api::models::PlayHistory {
                     track: track.clone(),
+                    listened_ms: None,
                     played_at: Some(at.to_string()),
                     context: None,
                 },

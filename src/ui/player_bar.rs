@@ -226,16 +226,18 @@ fn visualizer(app: &mut App, ui: &egui::Ui, rect: Rect, now: Option<&NowPlaying>
             if !sounding && app.player_bar_analyser.settled() {
                 return false;
             }
+            let mut buffer = [0.0; vis::WIDE_SAMPLES];
             let samples = if sounding {
                 app.winamp
                     .tap
-                    .window(vis::WIDE_SAMPLES, app.visualizer_lag())
+                    .window_into(&mut buffer, app.visualizer_lag());
+                buffer.as_slice()
             } else {
-                Vec::new()
+                &[]
             };
             let levels = app
                 .player_bar_analyser
-                .step(&samples, std::time::Instant::now());
+                .step(samples, std::time::Instant::now());
             let peaks = app.player_bar_analyser.peaks();
             spectrum(&painter, rect, &levels, &peaks, &colours, strength);
             sounding || !app.player_bar_analyser.settled()
@@ -245,15 +247,15 @@ fn visualizer(app: &mut App, ui: &egui::Ui, rect: Rect, now: Option<&NowPlaying>
                 return false;
             }
             // Winamp's scope with a column every eight points or so.
-            let count = (rect.width() / 8.0).clamp(75.0, 320.0) as usize;
-            let samples = app
-                .winamp
-                .tap
-                .window(count * vis::SCOPE_STEP, app.visualizer_lag());
+            const MAX_COLUMNS: usize = 320;
+            let count = (rect.width() / 8.0).clamp(75.0, MAX_COLUMNS as f32) as usize;
+            let mut buffer = [0.0; MAX_COLUMNS * vis::SCOPE_STEP];
+            let samples = &mut buffer[..count * vis::SCOPE_STEP];
+            app.winamp.tap.window_into(samples, app.visualizer_lag());
             waveform(
                 &painter,
                 rect,
-                &vis::scope_line(&samples, count),
+                &vis::scope_line(samples, count),
                 &colours,
                 strength,
             );
@@ -926,20 +928,17 @@ pub(super) fn transport_buttons(
         x += width + TRANSPORT_GAP * scale;
         rect
     };
-    let centered = |ui: &mut egui::Ui, rect: Rect| {
-        ui.new_child(
-            UiBuilder::new()
-                .max_rect(rect)
-                .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
-        )
-    };
     let hidden = ui.opacity() == 0.0;
 
     let shuffle_color = if shuffle { palette.accent } else { dim };
     let shuffle_tip = if shuffle_mode.is_smart() {
-        gettext(app.locale, "Smart shuffle")
+        let base = gettext(app.locale, "Smart shuffle");
+        match app.smart_shuffle_unavailable_reason() {
+            Some(reason) => format!("{base}\n{reason}"),
+            None => base.into_owned(),
+        }
     } else {
-        gettext(app.locale, "Shuffle")
+        gettext(app.locale, "Shuffle").into_owned()
     };
     let id = transport_id(ui, "shuffle");
     let shuffle_button = theme::icon_button_in_cell(
@@ -997,15 +996,26 @@ pub(super) fn transport_buttons(
     } else {
         (palette.text, palette.text_hover(), palette.window)
     };
-    if transport_shows_spinner(app, now) {
-        let mut cell = centered(ui, disc);
-        theme::circle_spinner(
-            &mut cell,
+    let spinning = transport_shows_spinner(app, now);
+    let tooltip = if playing {
+        gettext(app.locale, "Pause")
+    } else if spinning {
+        gettext(app.locale, "Loading…")
+    } else {
+        gettext(app.locale, "Play")
+    };
+    let play_button = if spinning {
+        // The spinner's child Ui takes the automatic ID reserved by transport_id.
+        let id = ui.scope_id().with(("transport", "play"));
+        theme::circle_spinner_in_cell(
+            ui,
+            id,
+            disc,
             disc_size,
-            disc_fill,
+            [disc_fill, disc_hover],
             disc_glyph,
-            &gettext(app.locale, "Loading…"),
-        );
+            &tooltip,
+        )
     } else {
         let icon = if playing {
             Icon::PauseFilled
@@ -1013,25 +1023,12 @@ pub(super) fn transport_buttons(
             Icon::PlayFilled
         };
         let id = transport_id(ui, "play");
-        if theme::circle_button_in_cell(
-            ui,
-            id,
-            disc,
-            icon,
-            disc_size,
-            disc_fill,
-            disc_hover,
-            disc_glyph,
-            &if playing {
-                gettext(app.locale, "Pause")
-            } else {
-                gettext(app.locale, "Play")
-            },
+        theme::circle_button_in_cell(
+            ui, id, disc, icon, disc_size, disc_fill, disc_hover, disc_glyph, &tooltip,
         )
-        .clicked()
-        {
-            app.actions.push(Action::TogglePlay);
-        }
+    };
+    if play_button.clicked() {
+        app.actions.push(Action::TogglePlay);
     }
 
     let id = transport_id(ui, "next");
@@ -1624,6 +1621,80 @@ mod player_bar_tint_tests {
         let player = narrowest(3).unwrap();
         let two_buttons = 2.0 * (18.0 + theme::ICON_BUTTON_PAD + 6.0);
         assert!((player - lyrics) as f32 >= two_buttons - 1.0);
+    }
+
+    #[test]
+    fn clicking_the_transport_spinner_toggles_playback() {
+        let root =
+            std::env::temp_dir().join(format!("spotifast-transport-test-{}", std::process::id()));
+        let mut app = App::new(
+            &crate::backend::Waker::default(),
+            crate::paths::AppDirs {
+                config: root.join("config"),
+                state: root.join("state"),
+                cache: root.join("cache"),
+            },
+            crate::settings::Settings::default(),
+            crate::app::AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+                autostart: false,
+            },
+        );
+        let now = NowPlaying {
+            local: true,
+            device_name: None,
+            device_kind: None,
+            uri: "spotify:track:one".into(),
+            id: Some("one".into()),
+            title: "One".into(),
+            artists: Vec::new(),
+            subtitle: String::new(),
+            album_name: String::new(),
+            album_id: None,
+            show_id: None,
+            art_url: None,
+            art_small: None,
+            duration_ms: 200_000,
+            position_ms: 0,
+            playing: true,
+            loading: true,
+            shuffle: false,
+            repeat: RepeatMode::Off,
+            volume_percent: 50,
+            can_control: true,
+            can_set_volume: true,
+            is_episode: false,
+            resuming: false,
+        };
+        assert!(transport_shows_spinner(&app, Some(&now)));
+
+        let ctx = egui::Context::default();
+        let center = pos2(160.0, 100.0);
+        let mut draw = |events| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 200.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| transport_buttons(&mut app, ui, Some(&now), center, 1.0),
+            );
+            out.textures_delta.clear();
+        };
+        let button = |pressed| egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        draw(vec![]);
+        draw(vec![egui::Event::PointerMoved(center), button(true)]);
+        draw(vec![button(false)]);
+        assert!(matches!(app.actions.as_slice(), [Action::TogglePlay]));
+        app.backend.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

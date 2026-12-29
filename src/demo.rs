@@ -596,6 +596,7 @@ pub fn populate(app: &mut App) {
             .enumerate()
             .map(|(index, track)| PlayHistory {
                 track: track.clone(),
+                listened_ms: None,
                 played_at: Some("2026-08-26T21:12:00Z".into()),
                 context: contexts.get(index).cloned().flatten().map(|uri| {
                     crate::api::models::Context {
@@ -615,6 +616,7 @@ pub fn populate(app: &mut App) {
         .enumerate()
         .map(|(index, track)| PlayHistory {
             track: track.clone(),
+            listened_ms: None,
             played_at: Some(demo_added_at(index, recents_now)),
             context: None,
         })
@@ -1650,9 +1652,9 @@ pub fn apply_flags(app: &mut App, page: Option<&str>, show: Option<&str>) {
                 ));
                 app.show_update = true;
             }
-            // Settings filtered down to the automatic update switch.
+            // Settings filtered down to the automatic update checks.
             "settings-updates" => {
-                app.winamp.demo_settings_filter = Some("Update automatically".into());
+                app.winamp.demo_settings_filter = Some("Automatic update checks".into());
             }
             // The update window of a copy that can't update itself, for
             // each way Spotifast is installed.
@@ -4566,8 +4568,8 @@ mod tests {
     }
 
     #[test]
-    fn update_window_keeps_downloads_running_and_waits_for_restart() {
-        use crate::updates::{DownloadState, Installation, Kind, Prepared};
+    fn update_window_announces_release_without_offering_direct_download_or_install() {
+        use crate::updates::{DownloadState, Installation, Kind};
         use egui::accesskit::{Action as AccessibleAction, Role};
         let (ctx, mut app) = accessible_app("update-window");
         app.update = Some(crate::updates::Release {
@@ -4579,25 +4581,22 @@ mod tests {
             executable: std::path::PathBuf::from("/test/spotifast"),
             kind: Kind::Portable,
         };
-        app.update_support = Some(Ok(installation.clone()));
+        app.update_support = Some(Ok(installation));
         assert!(!app.show_update);
         app.actions.push(Action::ShowUpdate);
         accessible_frame(&ctx, &mut app, vec![]);
-        // The window's first frame only measures it, and egui keeps
-        // widgets it has not shown out of the screen-reader tree.
         accessible_frame(&ctx, &mut app, vec![]);
         let tree = accessible_frame(&ctx, &mut app, vec![]);
-        let download = accessible_node(&tree, "Download update", Role::Button);
-        accessible_frame(
-            &ctx,
-            &mut app,
-            vec![accessible_action(download, AccessibleAction::Click, None)],
+        // Spotifast Plus only announces upstream releases and links to GitHub;
+        // it never offers direct binary download or in-place installation.
+        let _ = accessible_node(&tree, "Release notes", Role::Link);
+        assert!(
+            tree.nodes.iter().all(|(_, node)| {
+                let label = node.label().unwrap_or_default();
+                label != "Download update" && label != "Restart to update"
+            }),
+            "fork update window must not offer direct download or install buttons"
         );
-        assert!(matches!(
-            app.update_download,
-            DownloadState::Downloading { .. }
-        ));
-        let tree = accessible_frame(&ctx, &mut app, vec![]);
         let close = accessible_node(&tree, "Close update", Role::Button);
         accessible_frame(
             &ctx,
@@ -4605,25 +4604,7 @@ mod tests {
             vec![accessible_action(close, AccessibleAction::Click, None)],
         );
         assert!(!app.show_update);
-        assert!(matches!(
-            app.update_download,
-            DownloadState::Downloading { .. }
-        ));
-        app.update_download =
-            DownloadState::Ready(Box::new(Prepared::sample(installation, "9.9.9")));
-        accessible_frame(&ctx, &mut app, vec![]);
-        assert!(!app.show_update);
-        assert!(matches!(app.update_download, DownloadState::Ready(_)));
-        app.actions.push(Action::ShowUpdate);
-        accessible_frame(&ctx, &mut app, vec![]);
-        let tree = accessible_frame(&ctx, &mut app, vec![]);
-        let restart = accessible_node(&tree, "Restart to update", Role::Button);
-        accessible_frame(
-            &ctx,
-            &mut app,
-            vec![accessible_action(restart, AccessibleAction::Click, None)],
-        );
-        assert!(matches!(app.update_download, DownloadState::Installing));
+        assert!(matches!(app.update_download, DownloadState::Idle));
         app.backend.shutdown();
     }
 
@@ -5152,7 +5133,7 @@ mod tests {
             ("without a cover", "Compact track list"),
             ("Ctrl+0", "Interface zoom"),
             ("Rust", "About"),
-            ("installs them the next time", "Update automatically"),
+            ("Checks GitHub once a day", "Automatic update checks"),
         ] {
             let query = if cfg!(target_os = "macos") && query == "Ctrl+0" {
                 "Cmd+0"
@@ -5161,6 +5142,14 @@ mod tests {
             };
             let text = settings_text(&ctx, &mut app, query);
             assert!(text.iter().any(|text| text == row), "{query}: {text:?}");
+        }
+        for query in ["Update automatically", "installs them the next time"] {
+            let text = settings_text(&ctx, &mut app, query);
+            assert!(
+                text.iter()
+                    .any(|label| label.starts_with("No settings for")),
+                "{query}: {text:?}"
+            );
         }
         // fastframe-audio is the only output: Settings has no backend row.
         for query in ["Rodio", "ALSA", "PulseAudio"] {
@@ -5177,6 +5166,19 @@ mod tests {
     #[test]
     fn settings_search_never_shows_a_section_for_an_unavailable_row() {
         let (ctx, mut app) = accessible_app("settings-search-availability");
+        let text = settings_text(&ctx, &mut app, "milkdrop");
+        assert_eq!(
+            text.iter().any(|label| label == "MilkDrop window"),
+            cfg!(feature = "milkdrop"),
+            "{text:?}"
+        );
+        if !cfg!(feature = "milkdrop") {
+            assert!(
+                text.iter()
+                    .any(|label| label.starts_with("No settings for"))
+            );
+        }
+
         let text = settings_text(&ctx, &mut app, "Show in taskbar");
         assert_eq!(text.iter().any(|text| text == "Mini player"), cfg!(windows));
         if !cfg!(windows) {
@@ -10338,9 +10340,10 @@ mod tests {
                 "Player bar visualizer",
             ] {
                 let text = settings_text(&ctx, &mut app, title);
+                let available = !enabled && (title != "MilkDrop" || cfg!(feature = "milkdrop"));
                 assert_eq!(
                     text.iter().filter(|label| *label == title).count() > 1,
-                    !enabled,
+                    available,
                     "{title}: {text:?}"
                 );
             }
@@ -10348,7 +10351,6 @@ mod tests {
                 "Keep music playing when the window closes",
                 "Start with your computer",
                 "Automatic update checks",
-                "Update automatically",
             ] {
                 let text = settings_text(&ctx, &mut app, title);
                 assert!(
@@ -10396,7 +10398,11 @@ mod tests {
             let text = settings_text(&ctx, &mut app, title);
             // Windows can observe the owned process but cannot apply EQ to
             // its audible output. Keep the visualizers without promising EQ.
-            let supported = title != "Equalizer" || !cfg!(target_os = "windows");
+            let supported = match title {
+                "Equalizer" => !cfg!(target_os = "windows"),
+                "MilkDrop" => cfg!(feature = "milkdrop"),
+                _ => true,
+            };
             assert_eq!(
                 text.iter().filter(|label| *label == title).count() > 1,
                 supported,

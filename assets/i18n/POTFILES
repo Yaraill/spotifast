@@ -11,6 +11,7 @@ src/ui/soloist.rs
 src/soloist/mod.rs
 src/api/models.rs
 src/app/radio.rs
+src/history.rs
 src/milkdrop.rs
 src/model.rs
 src/settings.rs
@@ -27,10 +28,12 @@ src/ui/login.rs
 src/ui/mod.rs
 src/ui/palette.rs
 src/ui/prerelease.rs
+src/ui/profile.rs
 src/ui/radio.rs
 src/ui/search.rs
 src/ui/show.rs
 src/ui/stage.rs
+src/ui/stats.rs
 src/ui/topbar.rs
 src/ui/update.rs
 src/ui/winamp/equalizer.rs

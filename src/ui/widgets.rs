@@ -2570,7 +2570,7 @@ pub(crate) fn title_cell(
         line.text(row.item.name(), theme::medium(14.0), title_color);
         match row.item {
             PlayableItem::Track(track) => {
-                if woven_suggestion(app, row.context, &track.uri) {
+                if woven_suggestion(app, row.context, row.index, &track.uri) {
                     smart_badge_line(&mut line, &palette, app.locale);
                 }
                 if track.explicit {
@@ -2644,7 +2644,7 @@ pub(crate) fn title_cell(
         line.set_max_width(width);
         match row.item {
             PlayableItem::Track(track) => {
-                if woven_suggestion(app, row.context, &track.uri) {
+                if woven_suggestion(app, row.context, row.index, &track.uri) {
                     smart_badge_line(&mut line, &palette, app.locale);
                 }
                 if track.explicit {
@@ -3318,12 +3318,13 @@ fn smart_badge_line(line: &mut Line<'_>, palette: &Palette, locale: Locale) {
 /// playing now. The same song sitting in another visible collection is not
 /// one: only the order the suggestions were woven into carries the mark, so
 /// a playlist row and a queue row with the same track do not both light up.
-fn woven_suggestion(app: &App, context: &RowContext, uri: &str) -> bool {
+fn woven_suggestion(app: &App, context: &RowContext, index: usize, uri: &str) -> bool {
     if !app.smart_rows.contains(uri) {
         return false;
     }
     match context {
-        RowContext::Queue => true,
+        // A manually queued copy of a suggestion still belongs to Playing next.
+        RowContext::Queue => index >= app.queued_rows_len(),
         RowContext::Context { uri: ctx_uri, .. } => {
             app.smart_context.as_deref() == Some(ctx_uri.as_str())
         }
@@ -5484,6 +5485,23 @@ mod tests {
             uri: uri.to_string(),
             ..Default::default()
         })
+    }
+
+    #[test]
+    fn only_the_next_up_copy_of_a_manually_queued_suggestion_gets_a_badge() {
+        let mut app = test_app();
+        app.backend.shutdown();
+        let uri = "spotify:track:suggestion";
+        app.smart_rows.insert(uri.into());
+        app.manual_queue.push(uri.into());
+        app.queue = crate::model::Loadable::Loaded(Queue {
+            queue: vec![song(uri), song(uri)],
+            ..Default::default()
+        });
+
+        assert_eq!(app.queued_rows_len(), 1);
+        assert!(!woven_suggestion(&app, &RowContext::Queue, 0, uri));
+        assert!(woven_suggestion(&app, &RowContext::Queue, 1, uri));
     }
 
     #[test]

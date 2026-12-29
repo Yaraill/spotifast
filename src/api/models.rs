@@ -779,6 +779,11 @@ pub struct FollowedArtists {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 pub struct PlayHistory {
     pub track: Track,
+    /// Actual milliseconds listened during this local play, if recorded.
+    /// Older entries and remote Spotify plays omit this and fall back to
+    /// `track.duration_ms`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listened_ms: Option<u32>,
     #[serde(default)]
     pub played_at: Option<String>,
     #[serde(default)]
