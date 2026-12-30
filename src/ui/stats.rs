@@ -4,12 +4,10 @@ use std::sync::Arc;
 
 use egui::{CornerRadius, Rect, Sense, Vec2, pos2, vec2};
 
-use crate::api::models::PlayHistory;
 use crate::app::App;
 use crate::history::{
     DayBucket, ListeningSummary, RankedAlbum, RankedArtist, RankedTrack, StatsPeriod,
-    daily_breakdown_week_in, listening_summary_in, top_albums_in, top_artists_in,
-    top_tracks_with_counts_in, week_bounds_monday,
+    week_bounds_monday,
 };
 use crate::i18n::{gettext, pgettext};
 use crate::model::{Action, Page, RowContext};
@@ -17,142 +15,15 @@ use crate::theme::{self, Icon};
 
 use super::widgets;
 
-const TRACK_ROW_COUNT: usize = 20;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct StatsCacheKey {
-    counted_revision: u64,
-    plays_len: usize,
-    head_fingerprint: Option<(String, Option<String>, Option<u32>)>,
-    tail_fingerprint: Option<(String, Option<String>)>,
-    period: StatsPeriod,
-    today: jiff::civil::Date,
-    tz_key: String,
-}
-
-impl StatsCacheKey {
-    fn new(
-        counted_revision: u64,
-        plays: &[PlayHistory],
-        period: StatsPeriod,
-        today: jiff::civil::Date,
-        tz_key: &str,
-    ) -> Self {
-        Self {
-            counted_revision,
-            plays_len: plays.len(),
-            head_fingerprint: plays.first().map(|play| {
-                (
-                    play.track.uri.clone(),
-                    play.played_at.clone(),
-                    play.listened_ms,
-                )
-            }),
-            tail_fingerprint: plays
-                .last()
-                .map(|play| (play.track.uri.clone(), play.played_at.clone())),
-            period,
-            today,
-            tz_key: tz_key.to_owned(),
-        }
-    }
-
-    // Compare borrowed strings so a cache hit doesn't allocate a new key.
-    fn matches(
-        &self,
-        counted_revision: u64,
-        plays: &[PlayHistory],
-        period: StatsPeriod,
-        today: jiff::civil::Date,
-        tz_key: &str,
-    ) -> bool {
-        self.counted_revision == counted_revision
-            && self.plays_len == plays.len()
-            && self.period == period
-            && self.today == today
-            && self.tz_key == tz_key
-            && self
-                .head_fingerprint
-                .as_ref()
-                .map(|(uri, at, ms)| (uri, at, *ms))
-                == plays
-                    .first()
-                    .map(|p| (&p.track.uri, &p.played_at, p.listened_ms))
-            && self.tail_fingerprint.as_ref().map(|(uri, at)| (uri, at))
-                == plays.last().map(|p| (&p.track.uri, &p.played_at))
-    }
-}
-
-fn system_tz_key() -> String {
-    let tz = jiff::tz::TimeZone::system();
-    let offset = tz.to_offset(jiff::Timestamp::now());
-    match tz.iana_name() {
-        Some(name) => format!("{name}@{offset}"),
-        None => offset.to_string(),
-    }
-}
-
-struct StatsSnapshot {
-    earliest_date: Option<jiff::civil::Date>,
-    summary: ListeningSummary,
-    week_buckets: [DayBucket; 7],
-    artists: Vec<RankedArtist>,
-    albums: Vec<RankedAlbum>,
-    tracks: Vec<RankedTrack>,
-}
-
-struct StatsCache {
-    key: StatsCacheKey,
-    snapshot: Arc<StatsSnapshot>,
-}
-
-fn cached_stats(
-    ctx: &egui::Context,
-    counted_revision: u64,
-    plays: &[PlayHistory],
-    period: StatsPeriod,
-    today: jiff::civil::Date,
-    tz_key: &str,
-) -> Arc<StatsSnapshot> {
-    let id = egui::Id::unique("spotifast-stats-cache");
-    if let Some(cache) = ctx.data(|data| data.get_temp::<Arc<StatsCache>>(id))
-        && cache
-            .key
-            .matches(counted_revision, plays, period, today, tz_key)
-    {
-        return Arc::clone(&cache.snapshot);
-    }
-
-    let range = period.date_range(today);
-    let snapshot = Arc::new(StatsSnapshot {
-        earliest_date: crate::history::earliest_play_date_in(plays),
-        summary: listening_summary_in(plays, period, today),
-        week_buckets: daily_breakdown_week_in(plays, chart_day(period, today)),
-        artists: top_artists_in(plays, range, 10),
-        albums: top_albums_in(plays, range, 5),
-        tracks: top_tracks_with_counts_in(plays, range, TRACK_ROW_COUNT),
-    });
-    let cache = Arc::new(StatsCache {
-        key: StatsCacheKey::new(counted_revision, plays, period, today, tz_key),
-        snapshot: Arc::clone(&snapshot),
-    });
-    ctx.data_mut(|data| data.insert_temp(id, cache));
-    snapshot
-}
+pub(crate) const TRACK_ROW_COUNT: usize = 20;
 
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     let locale = app.locale;
-    let today = jiff::ZonedDateTime::now().date();
-    let tz_key = system_tz_key();
-    let stats = cached_stats(
-        ui.ctx(),
-        app.counted_revision(),
-        app.counted_plays(),
-        app.stats_period,
-        today,
-        &tz_key,
-    );
+    let now = jiff::ZonedDateTime::now();
+    let today = now.date();
+    let tz_offset_seconds = now.offset().seconds();
+    let snapshot = app.listening_stats_snapshot(app.stats_period, today, tz_offset_seconds);
 
     ui.add_space(12.0);
     ui.horizontal(|ui| {
@@ -186,7 +57,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             theme::regular(13.5),
             palette.secondary,
         );
-        if let Some(date) = stats.earliest_date {
+        if let Some(date) = snapshot.earliest_play_date {
             let date_text = format_history_since_date(locale, date);
             let badge =
                 gettext(locale, "Spotifast history since {date}").replace("{date}", &date_text);
@@ -233,8 +104,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
     ui.add_space(14.0);
 
-    let summary = &stats.summary;
-    if summary.plays == 0 && app.counted_plays().is_empty() {
+    if snapshot.summary.plays == 0 && app.counted_plays().is_empty() {
         widgets::empty_state(
             ui,
             &palette,
@@ -245,13 +115,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         return;
     }
 
-    kpi_grid(ui, &palette, locale, summary);
+    kpi_grid(ui, &palette, locale, &snapshot.summary);
     ui.add_space(14.0);
 
-    weekly_chart_card(ui, &palette, locale, &stats.week_buckets, today);
+    weekly_chart_card(ui, &palette, locale, &snapshot.week_buckets, today);
     ui.add_space(14.0);
 
-    if summary.plays == 0 {
+    if snapshot.summary.plays == 0 {
         widgets::empty_state(
             ui,
             &palette,
@@ -265,17 +135,17 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     insights_row(
         app,
         ui,
-        &stats.artists,
-        &stats.albums,
-        &summary.time_of_day_plays,
+        &snapshot.top_artists,
+        &snapshot.top_albums,
+        &snapshot.summary.time_of_day_plays,
     );
     ui.add_space(16.0);
 
-    top_tracks_section(app, ui, &stats.tracks);
+    top_tracks_section(app, ui, &snapshot.top_tracks);
 }
 
 /// A day of the week the weekly chart shows: the one the period ends in.
-fn chart_day(period: StatsPeriod, today: jiff::civil::Date) -> jiff::civil::Date {
+pub(crate) fn chart_day(period: StatsPeriod, today: jiff::civil::Date) -> jiff::civil::Date {
     period.date_range(today).map_or(today, |(_, end)| end)
 }
 
@@ -1118,66 +988,6 @@ mod tests {
         Locale::from_tag(tag).unwrap()
     }
 
-    #[test]
-    fn stats_cache_key_tracks_history_period_date_and_timezone() {
-        let today = date(2026, 12, 21);
-        let period = StatsPeriod::Today;
-        let tz = "UTC@+00:00";
-        let mut plays = [PlayHistory::default(), PlayHistory::default()];
-        plays[0].track.uri = "a".into();
-        plays[0].played_at = Some("2026-12-21".into());
-        plays[1].track.uri = "b".into();
-        let key = StatsCacheKey::new(1, &plays, period, today, tz);
-        let check = |revision, plays: &[PlayHistory], period, day, tz_key, expected| {
-            let other = StatsCacheKey::new(revision, plays, period, day, tz_key);
-            assert_eq!(key == other, expected);
-            assert_eq!(key.matches(revision, plays, period, day, tz_key), expected);
-        };
-        check(1, &plays, period, today, tz, true);
-        check(2, &plays, period, today, tz, false);
-        check(1, &plays, StatsPeriod::ThisWeek, today, tz, false);
-        check(1, &plays, period, today.tomorrow().unwrap(), tz, false);
-        check(1, &plays, period, today, "Europe/Istanbul@+03:00", false);
-        check(1, &plays[..1], period, today, tz, false);
-        plays[1].played_at = Some("2026-12-20".into());
-        check(1, &plays, period, today, tz, false);
-        plays[1].played_at = None;
-        plays[0].listened_ms = Some(35_000);
-        check(1, &plays, period, today, tz, false);
-    }
-
-    #[test]
-    fn stats_snapshot_is_reused_until_revision_or_play_changes() {
-        let ctx = egui::Context::default();
-        let snapshot = |rev, plays: &[PlayHistory]| {
-            cached_stats(
-                &ctx,
-                rev,
-                plays,
-                StatsPeriod::AllTime,
-                date(2026, 12, 21),
-                "UTC@+00:00",
-            )
-        };
-        let mut plays = [
-            PlayHistory::default(),
-            PlayHistory::default(),
-            PlayHistory::default(),
-        ];
-        plays[0].listened_ms = Some(35_000);
-        let first = snapshot(1, &plays);
-        assert!(Arc::ptr_eq(&first, &snapshot(1, &plays)));
-        plays[0].listened_ms = Some(40_000);
-        let updated = snapshot(1, &plays);
-        assert!(!Arc::ptr_eq(&first, &updated));
-        assert_eq!(first.summary.total_ms, 35_000);
-        assert_eq!(updated.summary.total_ms, 40_000);
-
-        // Even at the exact same slice address, a new counted_revision invalidates.
-        plays[1].track.duration_ms = 120_000;
-        assert_eq!(snapshot(2, &plays).summary.total_ms, 160_000);
-    }
-
     /// On a Monday, yesterday belongs to the week before.
     #[test]
     fn the_chart_shows_the_week_of_the_period() {
@@ -1265,7 +1075,8 @@ mod tests {
     #[cfg(feature = "demo")]
     #[test]
     fn the_rankings_cut_no_text_short() {
-        use crate::api::models::{Album, ArtistRef, Track};
+        use crate::api::models::{Album, ArtistRef, PlayHistory, Track};
+        use crate::history::{top_albums_in, top_artists_in, top_tracks_with_counts_in};
         use crate::ui::home::painted;
         let (mut app, root) = painted::demo_app("stats-text");
         let ctx = egui::Context::default();
