@@ -20,7 +20,7 @@ pub(crate) const TRACK_ROW_COUNT: usize = 20;
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     let locale = app.locale;
-    let now = jiff::Zoned::now();
+    let now = jiff::ZonedDateTime::now();
     let today = now.date();
     let tz_offset_seconds = now.offset().seconds();
     let snapshot = app.listening_stats_snapshot(app.stats_period, today, tz_offset_seconds);
@@ -908,9 +908,21 @@ fn top_tracks_section(app: &mut App, ui: &mut egui::Ui, ranked: &[RankedTrack]) 
                 Icon::Music,
                 Some(app.backend.art()),
             );
+            let duration = u32::try_from(entry.duration_ms).map_or_else(
+                |_| crate::util::format_total_ms(locale, entry.duration_ms),
+                crate::util::format_duration_ms,
+            );
+            let duration =
+                ui.painter()
+                    .layout_no_wrap(duration, theme::regular(12.5), palette.secondary);
+            let duration_pos = pos2(
+                rect.right() - 10.0 - duration.size().x,
+                rect.center().y - duration.size().y * 0.5,
+            );
+            let count_right = (rect.right() - 56.0).min(duration_pos.x - 10.0);
             let tr = Rect::from_min_max(
                 pos2(cover.right() + 10.0, rect.top() + 4.0),
-                pos2(rect.right() - 104.0, rect.bottom() - 4.0),
+                pos2(count_right - 48.0, rect.bottom() - 4.0),
             );
             super::home::paint_elided(
                 &ui.painter().with_clip_rect(tr),
@@ -935,19 +947,14 @@ fn top_tracks_section(app: &mut App, ui: &mut egui::Ui, ranked: &[RankedTrack]) 
                 palette.secondary,
             );
             ui.painter().text(
-                pos2(rect.right() - 56.0, rect.center().y),
+                pos2(count_right, rect.center().y),
                 egui::Align2::RIGHT_CENTER,
                 format!("{}×", entry.count),
                 theme::semibold(12.5),
                 palette.accent,
             );
-            ui.painter().text(
-                pos2(rect.right() - 10.0, rect.center().y),
-                egui::Align2::RIGHT_CENTER,
-                crate::util::format_duration_ms(entry.track.duration_ms),
-                theme::regular(12.5),
-                palette.secondary,
-            );
+            ui.painter()
+                .galley(duration_pos, duration, palette.secondary);
         }
         let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
         if resp.clicked() {
@@ -1092,6 +1099,7 @@ mod tests {
                 ..Default::default()
             },
             played_at: Some("2026-12-24T10:00:00Z".into()),
+            listened_ms: None,
             context: None,
         }];
         let artists = top_artists_in(&plays, None, 10);

@@ -639,12 +639,14 @@ fn wave_shapes(
     unit: f32,
 ) -> (Vec<Shape>, bool) {
     let sounding = app.visualizer_sounding(app.now_playing().as_ref());
+    let mut buffer = [0.0; vis::SCOPE_SAMPLES];
     let samples = if sounding {
         app.winamp
             .tap
-            .window(vis::SCOPE_SAMPLES, app.visualizer_lag())
+            .window_into(&mut buffer, app.visualizer_lag());
+        buffer.as_slice()
     } else {
-        Vec::new()
+        &[]
     };
     let line = Color32::from_rgba_unmultiplied(r, g, b, alpha);
     let glow = Color32::from_rgba_unmultiplied(r, g, b, alpha / 5);
@@ -687,13 +689,12 @@ pub(super) fn effect_shapes(
     let moving = match app.settings.vis {
         VisMode::Off => false,
         VisMode::Bars => {
-            let samples = if sounding {
+            let mut samples = [0.0; vis::FFT_SAMPLES];
+            if sounding {
                 app.winamp
                     .tap
-                    .window(vis::FFT_SAMPLES, app.visualizer_lag())
-            } else {
-                vec![0.0; vis::FFT_SAMPLES]
-            };
+                    .window_into(&mut samples, app.visualizer_lag());
+            }
             let bars = app.winamp.analyser.step(&samples, now);
             let slot = rect.width() / bars.len() as f32;
             let row = rect.height() / f32::from(vis::ROWS);
@@ -718,13 +719,12 @@ pub(super) fn effect_shapes(
             sounding || !app.winamp.analyser.settled()
         }
         VisMode::Scope => {
-            let samples = if sounding {
+            let mut samples = [0.0; vis::SCOPE_SAMPLES];
+            if sounding {
                 app.winamp
                     .tap
-                    .window(vis::SCOPE_SAMPLES, app.visualizer_lag())
-            } else {
-                vec![0.0; vis::SCOPE_SAMPLES]
-            };
+                    .window_into(&mut samples, app.visualizer_lag());
+            }
             let rows = vis::scope(&samples);
             let step = rect.width() / rows.len() as f32;
             let row = rect.height() / f32::from(vis::ROWS);

@@ -337,6 +337,7 @@ impl Client {
         }
         for attempt in 0..2 {
             let reused = conn.is_some();
+            let mut sent = false;
             let result = tokio::time::timeout(Duration::from_secs(5), async {
                 let (_, socket) = match conn.as_mut() {
                     Some(existing) => existing,
@@ -346,6 +347,7 @@ impl Client {
                     }
                 };
                 send(socket, body.clone()).await?;
+                sent = true;
                 loop {
                     let response = receive(socket).await?;
                     let kind = response["type"].as_str().unwrap_or_default();
@@ -369,13 +371,16 @@ impl Client {
                     }
                     return Ok(response);
                 }
-                Ok(Err(error)) if reused && attempt == 0 => {
-                    log::debug!("Soloist command socket dropped ({error}); reconnecting");
-                    *conn = None;
-                }
                 Ok(Err(error)) => {
+                    // After a completed send on a reused socket, Soloist may
+                    // have acted even if the reply was lost.
+                    let retry =
+                        reused && attempt == 0 && (!sent || is_idempotent_command(&body));
                     *conn = None;
-                    return Err(error);
+                    if !retry {
+                        return Err(error);
+                    }
+                    log::debug!("Soloist command socket dropped ({error}); reconnecting");
                 }
                 Err(_) => {
                     *conn = None;
@@ -386,6 +391,18 @@ impl Client {
         unreachable!("loop returns within two attempts")
     }
 }
+fn is_idempotent_command(body: &Value) -> bool {
+    match body["command"].as_str() {
+        // Resuming is idempotent. Loading a URI starts playback from its beginning.
+        Some("play") => body.get("uri").is_none(),
+        Some(
+            "get_state" | "get_queue" | "pause" | "seek" | "set_volume" | "set_shuffle"
+            | "set_repeat_track" | "set_repeat_context",
+        ) => true,
+        _ => false,
+    }
+}
+
 /// The song to hand Soloist's `play`, when the request is one song with
 /// nothing around it, from its start: a one-song list (a search row) or a
 /// track as its own context (`play-uri`, `play-search`).
@@ -624,6 +641,13 @@ pub(super) fn event_position(message: &Value) -> Option<u32> {
     position_ms(&message["position"], 0).or_else(|| position_ms(message, 0))
 }
 
+/// Soloist uses a Web API placeholder for a list of songs without a context.
+fn parse_context_uri(raw: &str) -> Option<String> {
+    let uri = crate::link::canonical_context_uri(raw);
+    (!uri.is_empty() && uri != "spotify:webapi" && !uri.starts_with("spotify:webapi:"))
+        .then_some(uri)
+}
+
 /// Soloist sends partial events between full playback states.
 #[cfg(any(windows, test))]
 #[derive(Default)]
@@ -645,13 +669,11 @@ impl OutputPlayback {
     }
 
     fn observe_fields(&mut self, message: &Value) {
-        if let Some(uri) = message
-            .get("context")
-            .and_then(|context| context["uri"].as_str())
-            .map(crate::link::canonical_context_uri)
-            .filter(|uri| !uri.is_empty() && uri != "spotify:webapi")
-        {
-            self.context_uri = Some(uri);
+        if let Some(context) = message.get("context") {
+            self.context_uri = context["uri"].as_str().and_then(parse_context_uri);
+        } else if message["type"] == "playback_state" && message["is_active"] != false {
+            // A transiently inactive snapshot during freeze can omit the last context.
+            self.context_uri = None;
         }
         if message.get("item").is_some() {
             let next = message["item"]["uri"]
@@ -716,9 +738,9 @@ fn playback(state: &Value, mut device: Device, delay_ms: u32) -> Result<Playback
         progress_ms: Some(position_ms(&state["position"], delay_ms).unwrap_or_default()),
         context: context["uri"]
             .as_str()
-            .filter(|s| !s.is_empty())
+            .and_then(parse_context_uri)
             .map(|uri| crate::api::models::Context {
-                uri: uri.into(),
+                uri,
                 kind: context["entity_type"].as_str().unwrap_or_default().into(),
             }),
         repeat_state: state["options"]["repeat"].as_str().unwrap_or("off").into(),
@@ -768,6 +790,54 @@ mod tests {
         let buffering = playback(&buffering_state, Device::default(), 0).unwrap();
         assert!(!buffering.is_playing);
         assert!(buffering.buffering);
+    }
+
+    #[test]
+    fn empty_and_placeholder_contexts_clear_the_previous_playlist() {
+        for context in [
+            json!(null),
+            json!({"uri":null}),
+            json!({"uri":""}),
+            json!({"uri":"spotify:webapi"}),
+            json!({"uri":"spotify:webapi:tracks"}),
+        ] {
+            let mut output = OutputPlayback::default();
+            output.observe(&json!({"context":{"uri":"spotify:playlist:p"}}));
+            let state = json!({"type":"playback_state","is_active":true,"context":context});
+            output.observe(&state);
+            assert_eq!(output.context_uri, None, "{state}");
+            let parsed = playback(&state, Device::default(), 0).unwrap();
+            assert!(parsed.context.is_none(), "{state}");
+        }
+    }
+
+    #[test]
+    fn omitted_context_survives_partial_events_until_a_full_state() {
+        let mut output = OutputPlayback::default();
+        output.observe(&json!({
+            "context":{"uri":"spotify:user:owner:playlist:p?sessionId=abc"},
+            "item":{"uri":"spotify:track:a"}
+        }));
+        output.observe(&json!({"type":"position_sync","position_ms":1000}));
+        output.observe(&json!({"type":"playback_changed","status":"paused"}));
+        output.observe(&json!({"type":"track_changed","item":{"uri":"spotify:track:b"}}));
+        assert_eq!(output.context_uri.as_deref(), Some("spotify:playlist:p"));
+
+        output.observe(&json!({"type":"context_changed","context":null}));
+        assert_eq!(output.context_uri, None);
+
+        output.observe(&json!({"context":{"uri":"spotify:playlist:p"}}));
+        output.observe(&json!({"type":"playback_state","is_active":true}));
+        assert_eq!(output.context_uri, None);
+    }
+
+    /// A list of songs plays with no context, as the Web API reports it, so
+    /// the playlist it was started from keeps its playing row (#1425).
+    #[test]
+    fn a_list_of_songs_reports_no_context() {
+        let state = json!({"is_active":true,"status":"playing","context":{"uri":"spotify:webapi:69mQf32PT0xDjXooR6bReG","entity_type":"unknown","decorations":{}}});
+        let got = playback(&state, Device::default(), 0).unwrap();
+        assert!(got.context.is_none());
     }
     #[tokio::test]
     async fn unbound_or_inactive_player_does_not_replace_remote_state() {
@@ -1402,6 +1472,54 @@ mod tests {
             .expect("the command goes to a new socket")
             .unwrap();
         assert!(late.is_empty(), "sent once, not twice");
+    }
+
+    #[tokio::test]
+    async fn skip_command_is_not_resent_if_socket_drops_after_send() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (done, finished) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let message = socket.next().await.unwrap().unwrap();
+            let command: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+            assert_eq!(command["command"], "pause");
+            push(
+                &mut socket,
+                json!({"type":"command_result","command":"pause"}),
+            )
+            .await;
+
+            let message = socket.next().await.unwrap().unwrap();
+            let command: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+            assert_eq!(command["command"], "skip_next");
+            drop(socket);
+
+            tokio::select! {
+                biased;
+                _ = listener.accept() => true,
+                _ = finished => false,
+            }
+        });
+
+        let client = Client::default();
+        client.listening(Some(port));
+        client.bind(Some(Device {
+            id: Some("soloist".into()),
+            ..Default::default()
+        }));
+        assert!(matches!(
+            client.dispatch(&remote(RemoteAction::Pause)).await,
+            Some(ApiResponse::Remote { result: Ok(()), .. })
+        ));
+        let result = client.dispatch(&remote(RemoteAction::Next)).await;
+        let _ = done.send(());
+        assert!(matches!(
+            result,
+            Some(ApiResponse::Remote { result: Err(_), .. })
+        ));
+        assert!(!server.await.unwrap(), "skip opened a second connection");
     }
 
     #[tokio::test]

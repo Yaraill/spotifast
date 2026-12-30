@@ -196,6 +196,20 @@ fn pool_mesh(rect: Rect, pool: Pool) -> Mesh {
     mesh
 }
 
+/// A soft light for a view that places its own: centred at `center` and as
+/// wide as `radii`, both fractions of `rect`, `strength` at its brightest.
+pub fn light(rect: Rect, center: [f32; 2], radii: [f32; 2], color: Color32, strength: f32) -> Mesh {
+    pool_mesh(
+        rect,
+        Pool {
+            center,
+            radii,
+            color,
+            strength,
+        },
+    )
+}
+
 /// The base: a vertical gradient from a shade above the window to it.
 fn base_mesh(rect: Rect, bottom: Color32) -> Mesh {
     let mut mesh = Mesh::default();

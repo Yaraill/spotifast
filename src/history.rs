@@ -31,6 +31,21 @@ pub fn counts_after(duration_ms: u32) -> std::time::Duration {
         .max(std::time::Duration::from_secs(1))
 }
 
+fn clamp_listened_ms(ms: u32, duration_ms: u32) -> u32 {
+    if duration_ms > 0 {
+        ms.min(duration_ms)
+    } else {
+        ms
+    }
+}
+
+/// Listening time for one play. Older and remote plays have no measurement.
+pub fn play_listened_ms(play: &PlayHistory) -> u64 {
+    let duration = play.track.duration_ms;
+    let listened = play.listened_ms.unwrap_or(duration);
+    u64::from(clamp_listened_ms(listened, duration))
+}
+
 /// The plays made here, newest first.
 #[derive(Default)]
 pub struct History {
@@ -132,6 +147,17 @@ impl History {
 
     /// Writes down that `track` was played at `at`, newest first.
     pub fn record(&mut self, track: Track, at: jiff::Timestamp) {
+        self.record_with_listened(track, at, None);
+    }
+
+    /// Records a counted play and the time heard so far, when known.
+    pub fn record_with_listened(
+        &mut self,
+        track: Track,
+        at: jiff::Timestamp,
+        listened_ms: Option<u32>,
+    ) {
+        let listened_ms = listened_ms.map(|ms| clamp_listened_ms(ms, track.duration_ms));
         if !track.uri.is_empty() {
             *self.counts.entry(track.uri.clone()).or_default() += 1;
         }
@@ -139,6 +165,7 @@ impl History {
             0,
             PlayHistory {
                 track,
+                listened_ms,
                 played_at: Some(at.to_string()),
                 context: None,
             },
@@ -154,6 +181,21 @@ impl History {
         }
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
+    }
+
+    /// Advances only the newest local play, without counting it again.
+    pub fn update_latest_listened(&mut self, uri: &str, listened_ms: u32) -> bool {
+        let Some(entry) = self.plays.first_mut().filter(|play| play.track.uri == uri) else {
+            return false;
+        };
+        let ms = clamp_listened_ms(listened_ms, entry.track.duration_ms);
+        if ms <= entry.listened_ms.unwrap_or(0) {
+            return false;
+        }
+        entry.listened_ms = Some(ms);
+        self.revision = self.revision.wrapping_add(1);
+        self.dirty = true;
+        true
     }
 
     pub fn clear(&mut self) {
@@ -309,6 +351,7 @@ pub struct DayBucket {
 pub struct RankedTrack {
     pub track: Track,
     pub count: usize,
+    pub duration_ms: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -353,7 +396,7 @@ fn play_local_datetime(
 
     let at = play.played_at.as_deref()?;
     if let Ok(ts) = at.parse::<jiff::Timestamp>() {
-        let zoned = ts.to_zoned(tz.clone());
+        let zoned = ts.to_zoned_datetime(tz.clone());
         Some((zoned.date(), Some(zoned.hour() as u8)))
     } else {
         let date = at.get(..10)?.parse::<jiff::civil::Date>().ok()?;
@@ -384,7 +427,7 @@ fn date_in_opt_range(
     }
 }
 
-/// Counts plays and total track duration whose local date falls in `start..=end`.
+/// Counts plays and listening time for local dates in `start..=end`.
 pub fn stats_for_range_in(
     plays: &[PlayHistory],
     start: jiff::civil::Date,
@@ -396,13 +439,13 @@ pub fn stats_for_range_in(
     for play in plays {
         if play_local_date(play, &tz).is_some_and(|day| (start..=end).contains(&day)) {
             count += 1;
-            ms += u64::from(play.track.duration_ms);
+            ms += play_listened_ms(play);
         }
     }
     (count, ms)
 }
 
-/// Counts plays and total track duration whose timestamp falls on local `date`.
+/// Counts plays and listening time on local `date`.
 pub fn stats_for_date_in(plays: &[PlayHistory], date: jiff::civil::Date) -> (usize, u64) {
     stats_for_range_in(plays, date, date)
 }
@@ -560,7 +603,7 @@ fn listening_summary_with_tz(
         let Some((day, hour)) = play_local_datetime(play, tz) else {
             if range.is_none() {
                 count += 1;
-                total_ms += u64::from(play.track.duration_ms);
+                total_ms += play_listened_ms(play);
                 if !play.track.uri.is_empty() {
                     unique_tracks.insert(play.track.uri.as_str());
                 }
@@ -580,7 +623,7 @@ fn listening_summary_with_tz(
         };
         if date_in_opt_range(day, range) {
             count += 1;
-            total_ms += u64::from(play.track.duration_ms);
+            total_ms += play_listened_ms(play);
             if !play.track.uri.is_empty() {
                 unique_tracks.insert(play.track.uri.as_str());
             }
@@ -609,7 +652,7 @@ fn listening_summary_with_tz(
         if let Some(prev) = prev_range
             && date_in_opt_range(day, Some(prev))
         {
-            prev_ms += u64::from(play.track.duration_ms);
+            prev_ms += play_listened_ms(play);
         }
     }
 
@@ -658,7 +701,7 @@ fn daily_breakdown_week_with_tz(
             let idx = day.weekday().to_monday_zero_offset() as usize;
             if let Some(bucket) = buckets.get_mut(idx) {
                 bucket.plays += 1;
-                bucket.duration_ms += u64::from(play.track.duration_ms);
+                bucket.duration_ms += play_listened_ms(play);
             }
         }
     }
@@ -685,6 +728,7 @@ fn top_tracks_with_counts_with_tz(
     struct Entry<'a> {
         track: &'a Track,
         count: usize,
+        duration_ms: u64,
         first_index: usize,
     }
     let mut by_uri: HashMap<&str, Entry<'_>> = HashMap::new();
@@ -701,6 +745,7 @@ fn top_tracks_with_counts_with_tz(
         match by_uri.get_mut(uri) {
             Some(entry) => {
                 entry.count += 1;
+                entry.duration_ms += play_listened_ms(play);
                 if track_richness(&play.track) > track_richness(entry.track) {
                     entry.track = &play.track;
                 }
@@ -711,6 +756,7 @@ fn top_tracks_with_counts_with_tz(
                     Entry {
                         track: &play.track,
                         count: 1,
+                        duration_ms: play_listened_ms(play),
                         first_index: index,
                     },
                 );
@@ -729,6 +775,7 @@ fn top_tracks_with_counts_with_tz(
         .map(|entry| RankedTrack {
             track: entry.track.clone(),
             count: entry.count,
+            duration_ms: entry.duration_ms,
         })
         .collect()
 }
@@ -787,7 +834,7 @@ fn top_artists_with_tz(
         match by_key.get_mut(&key) {
             Some(entry) => {
                 entry.count += 1;
-                entry.duration_ms += u64::from(play.track.duration_ms);
+                entry.duration_ms += play_listened_ms(play);
                 if entry.id.is_none() {
                     entry.id = artist.id.clone();
                 }
@@ -807,7 +854,7 @@ fn top_artists_with_tz(
                         uri: artist.uri.clone(),
                         image_url: cover,
                         count: 1,
-                        duration_ms: u64::from(play.track.duration_ms),
+                        duration_ms: play_listened_ms(play),
                         first_index: index,
                     },
                 );
@@ -881,7 +928,7 @@ fn top_albums_with_tz(
         match by_key.get_mut(&key) {
             Some(entry) => {
                 entry.count += 1;
-                entry.duration_ms += u64::from(play.track.duration_ms);
+                entry.duration_ms += play_listened_ms(play);
                 if entry.album.images.is_empty() && !album.images.is_empty() {
                     entry.album = album;
                 }
@@ -893,7 +940,7 @@ fn top_albums_with_tz(
                         album,
                         artist_name,
                         count: 1,
-                        duration_ms: u64::from(play.track.duration_ms),
+                        duration_ms: play_listened_ms(play),
                         first_index: index,
                     },
                 );
@@ -1064,6 +1111,7 @@ mod tests {
                 ..Track::default()
             },
             played_at: Some(at.to_string()),
+            listened_ms: None,
             context: None,
         }
     }
@@ -1089,6 +1137,116 @@ mod tests {
         let mut heard = play(uri, at);
         heard.track.duration_ms = seconds * 1000;
         heard
+    }
+
+    #[test]
+    fn legacy_plays_fall_back_to_track_duration() {
+        let json = r#"[{"track":{"uri":"a","duration_ms":240000},"played_at":"2026-12-21"}]"#;
+        let plays: Vec<PlayHistory> = serde_json::from_str(json).unwrap();
+        assert_eq!(plays[0].listened_ms, None);
+        assert_eq!(play_listened_ms(&plays[0]), 240_000);
+        let saved = serde_json::to_value(&plays).unwrap();
+        assert!(saved[0].get("listened_ms").is_none());
+    }
+
+    #[test]
+    fn a_partial_play_counts_once_with_only_the_time_heard() {
+        let at: jiff::Timestamp = "2026-12-21T12:00:00Z".parse().unwrap();
+        let date = at.to_zoned_datetime(jiff::tz::TimeZone::system()).date();
+        let track = Track {
+            uri: "a".into(),
+            duration_ms: 240_000,
+            artists: vec![crate::api::models::ArtistRef {
+                name: "Artist".into(),
+                ..Default::default()
+            }],
+            album: Some(Album {
+                name: "Album".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut history = History::default();
+        history.record_with_listened(track, at, Some(35_000));
+        assert_eq!(history.stats_for_date(date), (1, 35_000));
+        assert_eq!(history.stats_for_week(date), (1, 35_000));
+
+        let remote = [song("a", "2026-12-21T12:00:05Z", 240)];
+        for plays in [
+            merged(history.plays(), &remote),
+            counted(history.plays(), &remote),
+        ] {
+            assert_eq!(plays.len(), 1);
+            assert_eq!(plays[0].listened_ms, Some(35_000));
+        }
+
+        let plays = history.plays();
+        let saved = serde_json::to_string(plays).unwrap();
+        let restored: Vec<PlayHistory> = serde_json::from_str(&saved).unwrap();
+        assert_eq!(restored[0].listened_ms, Some(35_000));
+        let summary = listening_summary_in(plays, StatsPeriod::Today, date);
+        assert_eq!((summary.plays, summary.total_ms), (1, 35_000));
+        let tomorrow = date.tomorrow().unwrap();
+        let next = listening_summary_in(plays, StatsPeriod::Today, tomorrow);
+        assert_eq!(next.prev_total_ms, Some(35_000));
+        let week = daily_breakdown_week_in(plays, date);
+        let day = week[date.weekday().to_monday_zero_offset() as usize];
+        assert_eq!((day.plays, day.duration_ms), (1, 35_000));
+
+        let range = Some((date, date));
+        let artists = top_artists_in(plays, range, 1);
+        let albums = top_albums_in(plays, range, 1);
+        let tracks = top_tracks_with_counts_in(plays, range, 1);
+        assert_eq!((artists[0].count, artists[0].duration_ms), (1, 35_000));
+        assert_eq!((albums[0].count, albums[0].duration_ms), (1, 35_000));
+        assert_eq!((tracks[0].count, tracks[0].duration_ms), (1, 35_000));
+        assert_eq!(tracks[0].track.duration_ms, 240_000);
+    }
+
+    #[test]
+    fn repeated_plays_sum_individual_measurements_even_without_dates() {
+        let mut first = song("a", "", 240);
+        first.listened_ms = Some(35_000);
+        let mut second = first.clone();
+        second.listened_ms = Some(300_000);
+        let plays = [first, second];
+        let summary = listening_summary_in(
+            &plays,
+            StatsPeriod::AllTime,
+            jiff::civil::date(2026, 12, 21),
+        );
+        assert_eq!((summary.plays, summary.total_ms), (2, 275_000));
+        let tracks = top_tracks_with_counts_in(&plays, None, 1);
+        assert_eq!((tracks[0].count, tracks[0].duration_ms), (2, 275_000));
+    }
+
+    #[test]
+    fn only_progress_on_the_latest_play_changes_history() {
+        let mut history = History::default();
+        let at: jiff::Timestamp = "2026-12-21T12:00:00Z".parse().unwrap();
+        assert!(!history.update_latest_listened("a", 35_000));
+        history.record(song("a", "", 0).track, at);
+        assert!(history.update_latest_listened("a", 35_000));
+        assert_eq!(play_listened_ms(&history.plays()[0]), 35_000);
+
+        history.record_with_listened(song("b", "", 240).track, at, Some(30_000));
+        history.dirty = false;
+        let revision = history.revision();
+        assert!(!history.update_latest_listened("a", 40_000));
+        assert!(!history.update_latest_listened("b", 30_000));
+        assert!(!history.update_latest_listened("b", 29_000));
+        assert_eq!(history.revision(), revision);
+        assert!(!history.needs_save());
+
+        assert!(history.update_latest_listened("b", 35_000));
+        assert_eq!(history.plays()[0].listened_ms, Some(35_000));
+        assert_eq!(history.revision(), revision + 1);
+        assert!(history.needs_save());
+        assert!(history.update_latest_listened("b", 250_000));
+        assert_eq!(history.plays()[0].listened_ms, Some(240_000));
+        assert!(!history.update_latest_listened("b", 260_000));
+        assert_eq!(history.revision(), revision + 2);
+        assert_eq!(history.play_count("b"), 1);
     }
 
     /// A play counts after 30 seconds or halfway through a shorter track.
@@ -1432,7 +1590,7 @@ mod tests {
     #[test]
     fn stats_for_date_in_sums_duration_for_local_date() {
         let now = jiff::Timestamp::now();
-        let local_today = now.to_zoned(jiff::tz::TimeZone::system()).date();
+        let local_today = now.to_zoned_datetime(jiff::tz::TimeZone::system()).date();
         let yesterday = local_today.yesterday().unwrap();
         let plays = vec![
             PlayHistory {
@@ -1442,6 +1600,7 @@ mod tests {
                     ..Track::default()
                 },
                 played_at: Some(now.to_string()),
+                listened_ms: None,
                 context: None,
             },
             PlayHistory {
@@ -1451,6 +1610,7 @@ mod tests {
                     ..Track::default()
                 },
                 played_at: Some(now.to_string()),
+                listened_ms: None,
                 context: None,
             },
         ];
@@ -1555,6 +1715,7 @@ mod tests {
                 ..Default::default()
             },
             played_at: Some(at.into()),
+            listened_ms: None,
             context: None,
         };
 

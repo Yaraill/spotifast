@@ -1,24 +1,5 @@
-//! Self-update from GitHub releases, through fastframe-update.
-//!
-//! The previous release's helper installs the first release built on the
-//! crate, so what it relies on stays the same: `--version` prints
-//! `<command> <version>`, the new app accepts `--update-receipt` and
-//! `--update-error` (stripped by [`fastframe_update::intercept`] before the
-//! argument parser), and the handoff and receipt files keep their format.
-//!
-//! A copy that can't replace itself (a package manager's, a Flatpak, an
-//! AppImage someone else owns) still hears about each release, once its
-//! signed `checksums.txt` verifies ([`Updater::verify`]). The update window
-//! then says how it was installed and shows the command that updates it,
-//! with a Copy button ([`Notice`]); Spotifast never runs it.
-
-//!
-//! A copy that can replace itself updates on its own, by fastframe-update's
-//! shared rules ([`policy`]): a newer release on the same major version
-//! downloads in the background (not on a metered connection or without
-//! internet) and installs at the next start, before the window opens,
-//! unless the person turned **Update automatically** off or went back to an
-//! older version on purpose. Restart to update still installs it at once.
+//! Spotifast Plus announces signed upstream releases for review on GitHub.
+//! The fork never downloads or installs upstream binaries.
 
 pub use fastframe_update::policy::{self, Offer};
 pub use fastframe_update::{
@@ -45,11 +26,9 @@ pub const CONFIG: UpdateConfig = UpdateConfig {
         legacy_bundle_names: &[],
     },
     // Releases publish an Ed25519 signature for checksums.txt. Require it
-    // before downloading an update, using the release workflow's public key.
+    // before announcing a release, using the release workflow's public key.
     publisher_key: Some(include_str!("../assets/update-public-key.hex")),
-    // Releases build their AppImages before publishing, so the signed
-    // checksums.txt lists them (#737): an AppImage replaces itself with the
-    // next one.
+    // Upstream includes AppImages in its signed release manifest.
     appimage: true,
     ..UpdateConfig::new(
         "crmne/spotifast",
@@ -76,7 +55,7 @@ fn forget_cached_updater(cache: &UpdaterCache) {
     *cache.lock().unwrap_or_else(|lock| lock.into_inner()) = None;
 }
 
-// Check, download, and handoff share the HTTP runtime, certificate store,
+// Release checks share the HTTP runtime, certificate store,
 // and connection pool. A changed proxy policy discards the previous client;
 // a failed replacement must never fall back to that client's route.
 fn cached_updater(
@@ -96,54 +75,14 @@ fn cached_updater(
     Ok(updater)
 }
 
-/// How `release` reaches a copy that can install it: on its own
-/// ([`Offer::Automatic`]) or when the person asks. `newest_run` is the
-/// newest version that ran here ([`Settings::newest_run`](crate::settings::Settings::newest_run)).
-pub fn offer(release: &str, automatic: bool, newest_run: Option<&str>) -> Offer {
-    policy::offer(VERSION, release, automatic, Ok(()), newest_run)
+/// Upstream releases always require a manual review, regardless of saved settings.
+pub fn offer(_release: &str, _automatic: bool, _newest_run: Option<&str>) -> Offer {
+    Offer::Ask(policy::Ask::SwitchedOff)
 }
 
-/// At a start, before anything opens: hands the update an earlier run
-/// downloaded to the helper when it installs on its own. `true` when the
-/// helper took it and this process must quit now; it relaunches Spotifast
-/// with `arguments` once the new version is in place.
-pub fn install_kept(automatic: bool, newest_run: Option<&str>, arguments: Vec<String>) -> bool {
-    let updater = Updater::new(CONFIG, NoNetwork);
-    let prepared = match updater.kept() {
-        Ok(Some(prepared)) => prepared,
-        Ok(None) => return false,
-        Err(error) if error.downcast_ref::<Unsupported>().is_some() => {
-            log::debug!("skipping kept update check on this installation: {error:#}");
-            return false;
-        }
-        Err(error) => {
-            log::warn!("the update downloaded earlier failed its checks: {error:#}");
-            return false;
-        }
-    };
-    let version = prepared.version().to_owned();
-    if !policy::installs_at_start(VERSION, &version, automatic, newest_run, true) {
-        log::info!("keeping the downloaded update {version} for when it is asked for");
-        return false;
-    }
-    log::info!("installing the update {version} downloaded earlier");
-    match updater.handoff(prepared, arguments) {
-        Ok(()) => true,
-        Err(error) => {
-            log::warn!("could not install the update {version} at start: {error:#}");
-            false
-        }
-    }
-}
-
-/// A transport for work that never reaches the network: a kept download
-/// and its handoff are checked against what was stored beside the app.
-struct NoNetwork;
-
-impl fastframe_update::Transport for NoNetwork {
-    fn get(&self, _: &fastframe_update::Request<'_>) -> anyhow::Result<fastframe_update::Response> {
-        anyhow::bail!("installing at start reads nothing from the network")
-    }
+/// Never hand a download left by an earlier build to the installer.
+pub fn install_kept(_automatic: bool, _newest_run: Option<&str>, _arguments: Vec<String>) -> bool {
+    false
 }
 
 /// Whether this copy can install the release it was checked against, or
@@ -227,10 +166,15 @@ impl Route {
 /// of that version for this computer, is announced at all: a failure here
 /// is the check's failure.
 pub fn support(updater: &Updater, release: &Release) -> anyhow::Result<Support> {
-    let verified = updater.verify(release)?;
-    Ok(updater
-        .installable(&verified)
-        .map_err(|reason| notice(updater, &reason, &release.version)))
+    let _verified = updater.verify(release)?;
+    Ok(Err(fork_notice(&release.version)))
+}
+
+fn fork_notice(_version: &str) -> Notice {
+    Notice {
+        reason: "This custom Spotifast Plus build does not install upstream updates automatically. Review the upstream release on GitHub before merging.".into(),
+        route: None,
+    }
 }
 
 /// The notice for a copy that can't install `version`, for `reason`.
@@ -300,8 +244,8 @@ fn route(
         Manager::Apt => release_file.then_some(Route::Repository {
             from: Origin::Download,
         }),
-        Manager::Flatpak if release_file && arch == "x86_64" => {
-            let name = format!("spotifast-v{version}-x86_64.flatpak");
+        Manager::Flatpak if release_file => {
+            let name = format!("spotifast-v{version}-{arch}.flatpak");
             Some(Route::FlatpakBundle {
                 command: format!("flatpak install --user {}", saved(&name)),
                 download: format!("{DOWNLOADS}/v{version}/{name}"),
@@ -478,31 +422,35 @@ mod tests {
         CONFIG.validate().unwrap();
     }
 
-    /// An AppImage may replace itself only because the release workflow
-    /// builds the AppImages into the signed checksums.txt;
-    /// packaging/test-release-names.py checks that side.
     #[test]
-    fn appimages_update_themselves() {
+    fn the_update_config_recognises_appimages() {
         const { assert!(CONFIG.appimage) };
     }
 
-    /// A start with nothing downloaded starts as usual.
     #[test]
-    fn a_start_with_nothing_downloaded_installs_nothing() {
+    fn the_fork_never_installs_a_kept_update_at_start() {
         assert!(!install_kept(true, Some(VERSION), Vec::new()));
+        assert!(!install_kept(true, None, vec!["--demo".into()]));
+        assert!(!install_kept(false, None, Vec::new()));
     }
 
-    /// Spotifast's releases stay on major version 0, so every release
-    /// installs on its own until the person turns it off or goes back.
     #[test]
-    fn a_newer_release_installs_on_its_own_unless_the_person_went_back() {
+    fn the_fork_only_offers_upstream_releases_for_review() {
         let major: u64 = VERSION.split('.').next().unwrap().parse().unwrap();
         let next = format!("{major}.999.0");
-        assert_eq!(offer(&next, true, Some(VERSION)), Offer::Automatic);
-        assert_ne!(offer(&next, false, Some(VERSION)), Offer::Automatic);
-        // Went back from `next`: offered, never installed on its own, and
-        // its download is not installed at the next start either.
-        assert_ne!(offer(&next, true, Some(&next)), Offer::Automatic);
+        for automatic in [true, false] {
+            for newest in [None, Some(VERSION), Some(next.as_str())] {
+                assert_eq!(
+                    offer(&next, automatic, newest),
+                    Offer::Ask(policy::Ask::SwitchedOff)
+                );
+            }
+        }
+        assert_eq!(
+            offer(&format!("{}.0.0", major + 1), true, None),
+            Offer::Ask(policy::Ask::SwitchedOff)
+        );
+        // The fork overrides the upstream startup policy even for a new minor release.
         assert!(!policy::installs_at_start(
             VERSION,
             &next,
@@ -517,6 +465,16 @@ mod tests {
             Some(VERSION),
             true
         ));
+    }
+
+    #[test]
+    fn the_fork_notice_explains_manual_review_without_an_install_route() {
+        let notice = fork_notice("0.999.0");
+        assert_eq!(notice.route, None);
+        assert_eq!(
+            notice.reason,
+            "This custom Spotifast Plus build does not install upstream updates automatically. Review the upstream release on GitHub before merging."
+        );
     }
 
     fn managed(manager: Manager, command: &str) -> Option<Managed> {
@@ -710,17 +668,24 @@ mod tests {
             flatpak.command(),
             Some("flatpak install --user ~/Downloads/spotifast-v0.18.0-x86_64.flatpak")
         );
-        // The release has no ARM Flatpak.
+        let flatpak_arm = route(
+            managed(Manager::Flatpak, "flatpak update rocks.spotifast.Spotifast"),
+            "0.18.0",
+            "aarch64",
+            no_vendor,
+            no_repository,
+            saved,
+        )
+        .unwrap();
         assert_eq!(
-            route(
-                managed(Manager::Flatpak, "flatpak update rocks.spotifast.Spotifast"),
-                "0.18.0",
-                "aarch64",
-                no_vendor,
-                no_repository,
-                saved
-            ),
-            None
+            flatpak_arm.download(),
+            Some(
+                "https://github.com/crmne/spotifast/releases/download/v0.18.0/spotifast-v0.18.0-aarch64.flatpak"
+            )
+        );
+        assert_eq!(
+            flatpak_arm.command(),
+            Some("flatpak install --user ~/Downloads/spotifast-v0.18.0-aarch64.flatpak")
         );
     }
 
