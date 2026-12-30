@@ -301,6 +301,7 @@ fn profile_hero(app: &mut App, ui: &mut egui::Ui, profile: &FullUserProfile, is_
                 align_thumbnail: false,
             },
             liked: false,
+            album_uri: None,
             kind: Cow::from(gettext(locale, "Profile").into_owned()),
             title,
             description: None,

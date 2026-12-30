@@ -7,6 +7,7 @@
 //! the spectrum and scope use mono samples.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -16,9 +17,9 @@ use librespot_playback::decoder::AudioPacket;
 use librespot_playback::mixer::VolumeGetter;
 use librespot_playback::{NUM_CHANNELS, SAMPLE_RATE};
 
-/// Half a second of audio.
+/// Half a second at the decoder's sample rate.
 const KEPT: usize = SAMPLE_RATE as usize / 2;
-/// How far behind the newest sample the visualiser looks, so that it shows
+/// How far behind decoded samples the visualiser looks, so that it shows
 /// what the speaker is playing rather than what the sink has queued: the
 /// sink keeps 180 to 200 ms queued, and the device holds a little more.
 pub const LAG: usize = SAMPLE_RATE as usize / 5;
@@ -55,6 +56,11 @@ const SPEC_SCALE: f32 = 0.5;
 /// child process, when one is running.
 pub struct AudioTap {
     samples: Mutex<VecDeque<f32>>,
+    /// The output mixer supplies live frames at the device rate, with no
+    /// decoder queue to compensate for. Update this with the mono samples.
+    live_tap: AtomicBool,
+    /// Decoder frames queued since the last live mixer write, capped at LAG.
+    decoder_lag_ready: AtomicUsize,
     /// The ring the MilkDrop child reads, attached while its window is open.
     #[cfg(feature = "milkdrop")]
     shm: Mutex<Option<std::sync::Arc<crate::milkdrop::shm::Ring>>>,
@@ -74,6 +80,8 @@ impl Default for AudioTap {
     fn default() -> Self {
         Self {
             samples: Mutex::new(VecDeque::with_capacity(KEPT)),
+            live_tap: AtomicBool::new(false),
+            decoder_lag_ready: AtomicUsize::new(LAG),
             #[cfg(feature = "milkdrop")]
             shm: Mutex::new(None),
             #[cfg(feature = "milkdrop")]
@@ -103,7 +111,7 @@ impl AudioTap {
     /// attached, MilkDrop's stereo shared-memory rings.
     pub fn push(&self, interleaved: &[f64], gain: f32) {
         let mut samples = self.samples.lock().unwrap_or_else(|p| p.into_inner());
-        record_mono(&mut samples, interleaved, gain);
+        self.record_decoder_mono(&mut samples, interleaved, gain);
         drop(samples);
         #[cfg(feature = "milkdrop")]
         {
@@ -125,6 +133,8 @@ impl AudioTap {
     /// buffers so the audio callback never blocks or allocates.
     pub fn try_push_f32(&self, interleaved: &[f32], gain: f32) {
         if let Ok(mut samples) = self.samples.try_lock() {
+            self.live_tap.store(true, Ordering::Relaxed);
+            self.decoder_lag_ready.store(0, Ordering::Relaxed);
             for frame in interleaved.as_chunks::<{ NUM_CHANNELS as usize }>().0 {
                 let mono = (frame[0] + frame[1]) * 0.5 * gain;
                 if samples.len() == KEPT {
@@ -157,7 +167,7 @@ impl AudioTap {
     #[cfg(target_os = "linux")]
     pub fn try_push(&self, interleaved: &[f64], gain: f32) {
         if let Ok(mut samples) = self.samples.try_lock() {
-            record_mono(&mut samples, interleaved, gain);
+            self.record_decoder_mono(&mut samples, interleaved, gain);
         }
         // Each lock is kept through the write: a clone of the ring here
         // could turn out to be the last, and free it on this thread.
@@ -171,36 +181,59 @@ impl AudioTap {
         }
     }
 
+    // Called while the mono buffer is locked so the counter tracks recorded frames.
+    fn record_decoder_mono(&self, samples: &mut VecDeque<f32>, interleaved: &[f64], gain: f32) {
+        self.live_tap.store(false, Ordering::Relaxed);
+        let ready = self.decoder_lag_ready.load(Ordering::Relaxed);
+        if ready < LAG {
+            let frames = interleaved.len() / NUM_CHANNELS as usize;
+            self.decoder_lag_ready
+                .store(ready.saturating_add(frames).min(LAG), Ordering::Relaxed);
+        }
+        record_mono(samples, interleaved, gain);
+    }
+
     /// `clear` for a realtime thread, when it can have the lock.
     #[cfg(target_os = "linux")]
     pub fn try_clear(&self) {
         if let Ok(mut samples) = self.samples.try_lock() {
+            self.live_tap.store(false, Ordering::Relaxed);
+            self.decoder_lag_ready.store(LAG, Ordering::Relaxed);
             samples.clear();
         }
     }
 
-    /// The `count` samples ending `lag` samples before the newest, with
-    /// silence where there is less than that.
+    /// Allocating version of [`Self::window_into`].
     pub fn window(&self, count: usize, lag: usize) -> Vec<f32> {
-        let samples = self.samples.lock().unwrap_or_else(|p| p.into_inner());
-        let end = samples.len().saturating_sub(lag);
-        let start = end.saturating_sub(count);
         let mut out = vec![0.0; count];
-        let taken = end - start;
-        for (slot, sample) in out[count - taken..]
-            .iter_mut()
-            .zip(samples.range(start..end))
-        {
-            *slot = *sample;
-        }
+        self.window_into(&mut out, lag);
         out
     }
 
+    /// Copy a window ending up to `lag` frames behind the decoder or at the
+    /// newest live mixer frame. After live mixing, limit the lag to the decoder
+    /// frames received since the switch. Pad any missing prefix with silence.
+    pub fn window_into(&self, out: &mut [f32], lag: usize) {
+        let samples = self.samples.lock().unwrap_or_else(|p| p.into_inner());
+        let effective_lag = if self.live_tap.load(Ordering::Relaxed) {
+            0
+        } else {
+            lag.min(self.decoder_lag_ready.load(Ordering::Relaxed))
+        };
+        let end = samples.len().saturating_sub(effective_lag);
+        let start = end.saturating_sub(out.len());
+        let (padding, window) = out.split_at_mut(out.len().saturating_sub(end));
+        padding.fill(0.0);
+        for (slot, sample) in window.iter_mut().zip(samples.range(start..end)) {
+            *slot = *sample;
+        }
+    }
+
     pub fn clear(&self) {
-        self.samples
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clear();
+        let mut samples = self.samples.lock().unwrap_or_else(|p| p.into_inner());
+        self.live_tap.store(false, Ordering::Relaxed);
+        self.decoder_lag_ready.store(LAG, Ordering::Relaxed);
+        samples.clear();
     }
 }
 
@@ -868,6 +901,59 @@ mod tests {
         assert_eq!(tap.window(2, 1), [0.0, 1.0]);
         tap.clear();
         assert_eq!(tap.window(2, 0), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn window_into_overwrites_reused_samples_and_pads_short_windows() {
+        let tap = AudioTap::new();
+        tap.push(&[0.5, 0.0, 0.5, 0.5, 1.0, 1.0], 1.0);
+        let mut out = [1.0; 4];
+        tap.window_into(&mut out, 1);
+        assert_eq!(out, [0.0, 0.0, 0.25, 0.5]);
+        assert_eq!(tap.window(out.len(), 1), out);
+        tap.window_into(&mut out, LAG);
+        assert_eq!(out, [0.0; 4]);
+    }
+
+    #[test]
+    fn only_live_mixer_samples_bypass_the_decoder_lag() {
+        let tap = AudioTap::new();
+        tap.try_push_f32(&[0.5, 0.0, 0.5, 0.5], 1.0);
+        let mut out = [0.0; 2];
+        tap.window_into(&mut out, LAG);
+        assert_eq!(out, [0.25, 0.5]);
+        assert_eq!(tap.window(out.len(), LAG), out);
+
+        tap.push(&[0.75, 0.75, 1.0, 1.0], 1.0);
+        tap.push(&vec![0.0; 2 * LAG], 1.0);
+        tap.window_into(&mut out, LAG);
+        assert_eq!(out, [0.75, 1.0]);
+        assert_eq!(tap.window(out.len(), 0), [0.0; 2]);
+    }
+
+    #[test]
+    fn decoder_lag_builds_up_without_rewinding_live_audio() {
+        const FRAMES: usize = 256;
+        const CHANNELS: usize = NUM_CHANNELS as usize;
+        let tap = AudioTap::new();
+        tap.try_push_f32(&[0.125; LAG * CHANNELS], 1.0);
+        tap.try_push_f32(&[0.25, 0.25, 0.5, 0.5], 1.0);
+
+        let mut out = [0.0; 2];
+        tap.window_into(&mut out, LAG);
+        assert_eq!(out, [0.25, 0.5]);
+
+        tap.push(&[0.75; FRAMES * CHANNELS], 1.0);
+        tap.window_into(&mut out, LAG);
+        assert_eq!(out, [0.25, 0.5]);
+
+        tap.push(&[0.0; (LAG - FRAMES) * CHANNELS], 1.0);
+        tap.window_into(&mut out, LAG);
+        assert_eq!(out, [0.25, 0.5]);
+
+        tap.push(&[0.0; 2 * CHANNELS], 1.0);
+        tap.window_into(&mut out, LAG);
+        assert_eq!(out, [0.75, 0.75]);
     }
 
     #[test]
